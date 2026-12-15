@@ -2836,6 +2836,15 @@ pub(crate) mod macos {
                 } else {
                     SCK_QUEUE_DEPTH
                 });
+            // Convert wide-gamut displays (e.g. Display P3 / custom ICC) to sRGB
+            // on the GPU so Windows RDP clients (which assume sRGB) don't look washed out.
+            if !matches!(
+                std::env::var("MACRDP_KEEP_DISPLAY_COLOR_SPACE").as_deref(),
+                Ok("1") | Ok("true") | Ok("TRUE")
+            ) {
+                set_color_space_srgb(&config);
+                tracing::info!("capture: output color space set to kCGColorSpaceSRGB");
+            }
             // The encoder's NV12 is BT.709 (the session is tagged 709), and the
             // BGRA path converts with that matrix too, so ask SCK for the same.
             if nv12 {
@@ -3046,6 +3055,47 @@ pub(crate) mod macos {
                 }
             }
         }
+    }
+
+    /// Set `SCStreamConfiguration.colorSpaceName` to `kCGColorSpaceSRGB`.
+    ///
+    /// Uses CoreGraphics's static `kCGColorSpaceSRGB` constant directly (for the
+    /// same non-retained CFString reason as `set_color_matrix_709`) so
+    /// `-[SCStreamConfiguration copyWithZone:]` stays memory-safe.
+    pub(crate) fn set_color_space_srgb(config: &SCStreamConfiguration) {
+        #[repr(C)]
+        struct CFStringOpaque {
+            _private: [u8; 0],
+        }
+        unsafe impl objc2::encode::RefEncode for CFStringOpaque {
+            const ENCODING_REF: objc2::encode::Encoding = objc2::encode::Encoding::Pointer(
+                &objc2::encode::Encoding::Struct("__CFString", &[]),
+            );
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            static kCGColorSpaceSRGB: *const CFStringOpaque;
+        }
+        unsafe {
+            let obj =
+                *(config as *const SCStreamConfiguration as *const *mut objc2::runtime::AnyObject);
+            let color_space = kCGColorSpaceSRGB;
+            let () = objc2::msg_send![obj, setColorSpaceName: color_space];
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn color_space_srgb_survives_the_configuration_copy() {
+        let config = SCStreamConfiguration::new().with_pixel_format(SckPixelFormat::BGRA);
+        set_color_space_srgb(&config);
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let obj =
+                *(&config as *const SCStreamConfiguration as *const *mut objc2::runtime::AnyObject);
+            let copy: *mut objc2::runtime::AnyObject = objc2::msg_send![obj, copy];
+            assert!(!copy.is_null());
+            let () = objc2::msg_send![copy, release];
+        });
     }
 
     /// Set `SCStreamConfiguration.colorMatrix` to BT.709.

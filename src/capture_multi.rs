@@ -184,6 +184,12 @@ async fn open_streams(
             .with_scales_to_fit(true)
             .with_preserves_aspect_ratio(false)
             .with_queue_depth(SCK_QUEUE_DEPTH);
+        if !matches!(
+            std::env::var("MACRDP_KEEP_DISPLAY_COLOR_SPACE").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        ) {
+            crate::capture::macos::set_color_space_srgb(&config);
+        }
         // `start` blocks until macOS confirms; on a blocking thread, so a
         // caller's time limit can still end the wait.
         let start_config = config.clone();

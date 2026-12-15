@@ -107,7 +107,7 @@ screencapturekit = { version = "2.1", features = ["async"] }
 # ironrdp crates name them as crates.io dependencies, so they are listed too.
 [patch.crates-io]
 ironrdp-server         = { git = "https://github.com/clintcan/IronRDP.git", rev = "1977020023ba4ce8cbfb9322d1b56bc78cee983d" }
-ironrdp-acceptor       = { git = "https://github.com/clintcan/IronRDP.git", rev = "1977020023ba4ce8cbfb9322d1b56bc78cee983d" }
+ironrdp-acceptor       = { path = "vendor/ironrdp-acceptor" }
 ironrdp-rdpdr          = { git = "https://github.com/clintcan/IronRDP.git", rev = "1977020023ba4ce8cbfb9322d1b56bc78cee983d" }
 ironrdp-dvc            = { git = "https://github.com/clintcan/IronRDP.git", rev = "1977020023ba4ce8cbfb9322d1b56bc78cee983d" }
 ironrdp-rdpeusb        = { git = "https://github.com/clintcan/IronRDP.git", rev = "1977020023ba4ce8cbfb9322d1b56bc78cee983d" }
@@ -140,6 +140,11 @@ ironrdp-usb            = { git = "https://github.com/clintcan/IronRDP.git", rev 
 # dependency on this repo. Use the local copy, so there is one.
 [patch."https://github.com/clintcan/macrdp"]
 macrdp-rdpeudp = { path = "vendor/macrdp-rdpeudp" }
+
+# Also override ironrdp-acceptor when resolved from the IronRDP git workspace
+# (e.g. ironrdp-server's path dependency) so there is only one copy.
+[patch."https://github.com/clintcan/IronRDP.git"]
+ironrdp-acceptor = { path = "vendor/ironrdp-acceptor" }
 
 [profile.release]
 lto = "thin"
