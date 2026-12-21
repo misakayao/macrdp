@@ -339,6 +339,13 @@ struct Args {
     #[arg(long)]
     allow_sleep: bool,
 
+    /// Pause video and audio streaming automatically after this many seconds
+    /// without client keyboard/mouse input (0 = disabled). Saves tunnel
+    /// bandwidth when the client is locked or idle; any subsequent mouse move
+    /// or keypress resumes immediately without disconnecting.
+    #[arg(long, default_value_t = 0)]
+    idle_pause_secs: u64,
+
     /// Attach a headless virtual display at --width × --height and serve
     /// THAT to the RDP client instead of mirroring the user's primary
     /// panel. Behaves like plugging in an external monitor — the local
@@ -2967,6 +2974,13 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
     if on("AUTO_UNLOCK", false) {
         argv.push("--auto-unlock".into());
     }
+    if on("ALLOW_SLEEP", false) {
+        argv.push("--allow-sleep".into());
+    }
+    if let Some(secs) = cfg.get("IDLE_PAUSE_SECS").filter(|s| !s.is_empty()) {
+        argv.push("--idle-pause-secs".into());
+        argv.push(secs.clone());
+    }
     if !on("RICH_CLIPBOARD", true) {
         argv.push("--no-rich-clipboard".into());
     }
@@ -3232,6 +3246,12 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
         ("MACRDP_AUDIT_JSON", "MACRDP_AUDIT_JSON"),
         ("MACRDP_AUDIT_LOG_MAX_BYTES", "MACRDP_AUDIT_LOG_MAX_BYTES"),
         ("MACRDP_AUDIT_LOG_MAX_FILES", "MACRDP_AUDIT_LOG_MAX_FILES"),
+        // Keep the display's native wide-gamut color space instead of converting
+        // ScreenCaptureKit output to sRGB (0 = convert to sRGB, default).
+        (
+            "KEEP_DISPLAY_COLOR_SPACE",
+            "MACRDP_KEEP_DISPLAY_COLOR_SPACE",
+        ),
     ] {
         let Some(val) = cfg.get(cfg_key).filter(|v| !v.is_empty()) else {
             continue;
@@ -3317,6 +3337,7 @@ const BRIDGED_ON_OFF_KEYS: &[&str] = &[
     "DETACH_RESTART_ON_STUCK",
     "GUARD_EXEMPT_LOOPBACK",
     "HEALTH_CHECK",
+    "KEEP_DISPLAY_COLOR_SPACE",
     "MACRDP_AUDIT_JSON",
     "MIC_DUMP",
 ];
@@ -3328,6 +3349,7 @@ const BRIDGED_ON_OFF_KEYS: &[&str] = &[
 /// reads; add a new key here when the loader starts reading it.
 const CONFIG_KEYS: &[&str] = &[
     "ADAPTIVE_BITRATE",
+    "ALLOW_SLEEP",
     "ALT_BACKTICK_SWITCH",
     "ALT_Q_QUIT",
     "ALT_SPACE_SPOTLIGHT",
@@ -3388,6 +3410,8 @@ const CONFIG_KEYS: &[&str] = &[
     "HEALTHCHECK_TIMEOUT_SECS",
     "HEALTH_CHECK",
     "HIDPI",
+    "IDLE_PAUSE_SECS",
+    "KEEP_DISPLAY_COLOR_SPACE",
     "KEYBOARD_LAYOUT",
     "LOCK_ON_DISCONNECT",
     "LOCK_ON_DISCONNECT_DELAY_MS",
@@ -4595,7 +4619,13 @@ async fn async_main() -> Result<()> {
     // backend (to gate frame emission) and the audio capture (to mute). The
     // server writes a new flag for each connection; `CaptureDisplay::updates`
     // puts that connection's flag into this slot.
-    let display_suppressed = capture::SuppressedFlag::default();
+    let display_suppressed = capture::SuppressedFlag::with_idle_pause_secs(args.idle_pause_secs);
+    if args.idle_pause_secs > 0 {
+        info!(
+            idle_pause_secs = args.idle_pause_secs,
+            "idle auto-pause enabled — video and audio pause after inactivity and resume on any input"
+        );
+    }
 
     // Armed by the capture loop before a reactivation it triggers; cleared per
     // connection by `conn_hooks::AdoptResetHook` so a flag the previous client
@@ -4685,7 +4715,8 @@ async fn async_main() -> Result<()> {
         args.keyboard_layout.clone(),
         Some(keyboard_layout_klid.clone()),
     )?
-    .with_active_monitors(active_monitors.clone());
+    .with_active_monitors(active_monitors.clone())
+    .with_activity_signal(display_suppressed.clone());
     let release_handle = input_handler.release_handle();
     let cliprdr: Box<dyn ironrdp_server::CliprdrServerFactory> = {
         #[cfg(target_os = "macos")]

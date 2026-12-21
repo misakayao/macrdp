@@ -315,3 +315,16 @@
 "The server doesn't read the password from the Keychain (USE_KEYCHAIN=0)." = "The server doesn't read the password from the Keychain (USE_KEYCHAIN=0).";
 "Sharp text" = "Sharp text";
 "When the screen is still, text and interface details are sent again without compression, so they look crisp rather than slightly blurred. H.264 only; one-monitor sessions." = "When the screen is still, text and interface details are sent again without compression, so they look crisp rather than slightly blurred. H.264 only; one-monitor sessions.";
+"Convert wide-gamut display to sRGB" = "Convert wide-gamut display to sRGB";
+"Converts wide-gamut (Display P3 / custom ICC) capture to sRGB on the GPU so Windows RDP clients don't look washed out. Turn off to keep the display's native color space." = "Converts wide-gamut (Display P3 / custom ICC) capture to sRGB on the GPU so Windows RDP clients don't look washed out. Turn off to keep the display's native color space.";
+"Idle auto-pause" = "Idle auto-pause";
+"Off" = "Off";
+"1 minute" = "1 minute";
+"3 minutes" = "3 minutes";
+"5 minutes" = "5 minutes";
+"10 minutes" = "10 minutes";
+"15 minutes" = "15 minutes";
+"30 minutes" = "30 minutes";
+"Pauses video and audio streaming after this period with no client keyboard/mouse input to save tunnel bandwidth (without disconnecting). Any mouse move or keypress resumes immediately." = "Pauses video and audio streaming after this period with no client keyboard/mouse input to save tunnel bandwidth (without disconnecting). Any mouse move or keypress resumes immediately.";
+"Allow Mac to sleep and auto-lock (disable caffeinate)" = "Allow Mac to sleep and auto-lock (disable caffeinate)";
+"By default macrdp runs caffeinate so the Mac doesn't sleep or auto-lock during remote access. Turn this on to restore normal macOS power management." = "By default macrdp runs caffeinate so the Mac doesn't sleep or auto-lock during remote access. Turn this on to restore normal macOS power management.";

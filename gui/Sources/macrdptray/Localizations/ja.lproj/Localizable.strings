@@ -315,3 +315,16 @@
 "The server doesn't read the password from the Keychain (USE_KEYCHAIN=0)." = "サーバーはキーチェーンからパスワードを読み込みません (USE_KEYCHAIN=0)。";
 "Sharp text" = "くっきりした文字";
 "When the screen is still, text and interface details are sent again without compression, so they look crisp rather than slightly blurred. H.264 only; one-monitor sessions." = "画面が静止しているとき、文字やインターフェイスの細部を圧縮せずに送り直し、ぼやけずにくっきり表示します。H.264 のみ。モニター 1 台のセッションのみ。";
+"Convert wide-gamut display to sRGB" = "広色域ディスプレイを sRGB に変換";
+"Converts wide-gamut (Display P3 / custom ICC) capture to sRGB on the GPU so Windows RDP clients don't look washed out. Turn off to keep the display's native color space." = "Display P3 などの広色域キャプチャを GPU で sRGB に変換し、Windows 側での色褪せを防ぎます。オフにするとディスプレイ本来の色空間を保持します。";
+"Idle auto-pause" = "無操作時の自動一時停止";
+"Off" = "オフ";
+"1 minute" = "1 分";
+"3 minutes" = "3 分";
+"5 minutes" = "5 分";
+"10 minutes" = "10 分";
+"15 minutes" = "15 分";
+"30 minutes" = "30 分";
+"Pauses video and audio streaming after this period with no client keyboard/mouse input to save tunnel bandwidth (without disconnecting). Any mouse move or keypress resumes immediately." = "設定時間クライアントからの入力がない場合、切断せずに映像と音声の配信を自動一時停止して通信量を節約します。マウス移動やキー入力で即座に再開します。";
+"Allow Mac to sleep and auto-lock (disable caffeinate)" = "Mac のスリープと自動ロックを許可（caffeinate を無効化）";
+"By default macrdp runs caffeinate so the Mac doesn't sleep or auto-lock during remote access. Turn this on to restore normal macOS power management." = "既定ではリモート接続中に切断されないよう caffeinate を実行します。オンにすると通常の macOS 省エネルギー設定に戻ります。";

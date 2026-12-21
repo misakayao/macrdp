@@ -324,6 +324,9 @@ private struct VideoTab: View {
                 Toggle(L("H.264 video (EGFX / AVC420)"), isOn: model.boolBinding("ENABLE_H264", default: true))
                 Text(L("Streams the screen as H.264 — far less bandwidth than legacy bitmaps. Recommended. Clients without an H.264 decoder fall back automatically."))
                     .font(.caption).foregroundColor(.secondary)
+                Toggle(L("Convert wide-gamut display to sRGB"), isOn: model.srgbColorSpaceBinding)
+                Text(L("Converts wide-gamut (Display P3 / custom ICC) capture to sRGB on the GPU so Windows RDP clients don't look washed out. Turn off to keep the display's native color space."))
+                    .font(.caption).foregroundColor(.secondary)
             }
             Section(L("Bitrate")) {
                 Stepper(value: Binding(
@@ -335,6 +338,18 @@ private struct VideoTab: View {
                 Toggle(L("Adaptive bitrate (lower under congestion)"), isOn: model.boolBinding("ADAPTIVE_BITRATE"))
                     .disabled(!model.bool("ENABLE_H264", default: true))
                 Text(L("The ceiling is the maximum. With Adaptive on, the server drops below it under congestion (thin/lossy link) and climbs back when it clears; on a clean link it stays at the ceiling. H.264 only."))
+                    .font(.caption).foregroundColor(.secondary)
+                Picker(L("Idle auto-pause"),
+                       selection: model.stringBinding("IDLE_PAUSE_SECS", default: "0")) {
+                    Text(L("Off")).tag("0")
+                    Text(L("1 minute")).tag("60")
+                    Text(L("3 minutes")).tag("180")
+                    Text(L("5 minutes")).tag("300")
+                    Text(L("10 minutes")).tag("600")
+                    Text(L("15 minutes")).tag("900")
+                    Text(L("30 minutes")).tag("1800")
+                }
+                Text(L("Pauses video and audio streaming after this period with no client keyboard/mouse input to save tunnel bandwidth (without disconnecting). Any mouse move or keypress resumes immediately."))
                     .font(.caption).foregroundColor(.secondary)
             }
             Section {
@@ -417,6 +432,10 @@ private struct DisplayTab: View {
                     .font(.caption).foregroundColor(.secondary)
             }
             Section(L("Lock while away (experimental)")) {
+                Toggle(L("Allow Mac to sleep and auto-lock (disable caffeinate)"),
+                       isOn: model.boolBinding("ALLOW_SLEEP"))
+                Text(L("By default macrdp runs caffeinate so the Mac doesn't sleep or auto-lock during remote access. Turn this on to restore normal macOS power management."))
+                    .font(.caption).foregroundColor(.secondary)
                 let headless = model.primaryMode != "none"
                 Toggle(L("Lock the Mac when the last client disconnects"),
                        isOn: model.boolBinding("LOCK_ON_DISCONNECT"))
