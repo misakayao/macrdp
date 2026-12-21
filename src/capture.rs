@@ -2727,6 +2727,12 @@ pub(crate) mod macos {
 
             let native_w = u16::try_from(display.width()).context("display width > u16")?;
             let native_h = u16::try_from(display.height()).context("display height > u16")?;
+            // Sync fresh display bounds out-of-process on every capture start/resize
+            // so input/cursor mapping cannot be stuck on a frozen in-process
+            // CGDisplayBounds after `--detach-primary`.
+            if target_display_id.is_some() {
+                let _ = crate::virtual_display::refresh_live_bounds(display.display_id());
+            }
             // Backing (Retina) pixel size of this display. Capturing at EITHER
             // the logical point size (native_w/h) or the backing pixel size
             // (the `--hidpi` path) is a 1:1 native capture — SCK delivers the

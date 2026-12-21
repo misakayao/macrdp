@@ -180,13 +180,12 @@ mod macos {
             // CGEvent::location is in global display points, top-left
             // origin; the captured display's bounds place it.
             let display = || {
-                let b = core_graphics::display::CGDisplay::new(display_id).bounds();
-                moves::DisplayRect {
-                    x: b.origin.x,
-                    y: b.origin.y,
-                    w: b.size.width,
-                    h: b.size.height,
-                }
+                let (x, y, w, h) =
+                    crate::virtual_display::live_bounds(display_id).unwrap_or_else(|| {
+                        let b = core_graphics::display::CGDisplay::new(display_id).bounds();
+                        (b.origin.x, b.origin.y, b.size.width, b.size.height)
+                    });
+                moves::DisplayRect { x, y, w, h }
             };
             let Some((x, y)) = moves::decide_position(
                 &mut self.position,
