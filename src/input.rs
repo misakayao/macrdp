@@ -1559,6 +1559,12 @@ mod macos {
         /// built-in panel) doesn't leave us posting to a stale rectangle,
         /// without paying a CG display lookup on every mouse move.
         fn target_bounds(&mut self) -> (f64, f64, f64, f64) {
+            if let Some(id) = self.target_display_id {
+                let cur = crate::virtual_display::current_id(id);
+                if let Some(live) = crate::virtual_display::live_bounds(cur) {
+                    return live;
+                }
+            }
             if let Some(b) = self.cached_bounds {
                 if self.bounds_cached_at.elapsed() < Self::BOUNDS_CACHE_TTL {
                     return b;
@@ -2484,11 +2490,14 @@ mod macos {
             let i = layout.monitor_at(x, y);
             let m = layout.monitors().get(i)?;
             let id = crate::virtual_display::current_id(*ids.get(i)?);
-            let b = CGDisplay::new(id).bounds();
+            let (ox, oy, w, h) = crate::virtual_display::live_bounds(id).unwrap_or_else(|| {
+                let b = CGDisplay::new(id).bounds();
+                (b.origin.x, b.origin.y, b.size.width, b.size.height)
+            });
             Some(super::map_onto_monitor(
                 (x, y),
                 (m.x, m.y, m.width, m.height),
-                (b.origin.x, b.origin.y, b.size.width, b.size.height),
+                (ox, oy, w, h),
             ))
         }
 
@@ -4241,8 +4250,11 @@ mod macos {
         const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 
         // Target rect in global top-left-origin coords (the display's live bounds).
-        let b = CGDisplay::new(display_id).bounds();
-        let (tx, ty, tw, th) = (b.origin.x, b.origin.y, b.size.width, b.size.height);
+        let (tx, ty, tw, th) =
+            crate::virtual_display::live_bounds(display_id).unwrap_or_else(|| {
+                let b = CGDisplay::new(display_id).bounds();
+                (b.origin.x, b.origin.y, b.size.width, b.size.height)
+            });
         if tw <= 0.0 || th <= 0.0 {
             return 0;
         }

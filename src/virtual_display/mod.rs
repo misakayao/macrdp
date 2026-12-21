@@ -15,17 +15,18 @@ mod private_api;
 #[cfg(target_os = "macos")]
 pub use macos::{
     arrange_displays, arrange_displays_for_session, is_hidpi_virtual_display, online_display,
-    online_display_ids, right_edge_excluding, run_arrange_helper, run_select_mode_helper,
-    screen_is_locked, shield_keeps_physical_main, take_detach_reenable_failed, CapturedPrimary,
-    DetachedPrimary, PrimaryOverride, ShieldedPrimary, VirtualDisplay, ARRANGE_ARG,
-    FOR_SESSION_ARG, SELECT_MODE_ARG,
+    online_display_ids, refresh_live_bounds, right_edge_excluding, run_arrange_helper,
+    run_query_bounds_helper, run_select_mode_helper, screen_is_locked, shield_keeps_physical_main,
+    take_detach_reenable_failed, CapturedPrimary, DetachedPrimary, PrimaryOverride,
+    ShieldedPrimary, VirtualDisplay, ARRANGE_ARG, FOR_SESSION_ARG, QUERY_BOUNDS_ARG,
+    SELECT_MODE_ARG,
 };
 
 #[cfg(not(target_os = "macos"))]
 pub use stub::{
     arrange_displays, arrange_displays_for_session, is_hidpi_virtual_display, online_display_ids,
-    right_edge_excluding, screen_is_locked, take_detach_reenable_failed, CapturedPrimary,
-    DetachedPrimary, PrimaryOverride, ShieldedPrimary, VirtualDisplay,
+    refresh_live_bounds, right_edge_excluding, screen_is_locked, take_detach_reenable_failed,
+    CapturedPrimary, DetachedPrimary, PrimaryOverride, ShieldedPrimary, VirtualDisplay,
 };
 
 /// When the virtual display runs HiDPI (`--virtual-display-hidpi`).
@@ -304,6 +305,57 @@ pub(crate) fn record_id_change(old: u32, new: u32) {
     remap.retain(|&(o, _)| o != old && o != new);
     remap.push((old, new));
     tracing::warn!(old, new, "virtual display re-registered under a new id");
+}
+
+/// Latest verified global-space bounds `(ox, oy, w, h)` for virtual displays,
+/// populated from out-of-process `CGDisplayBounds` queries.
+///
+/// On macOS 26.6.2, once `macrdp` calls `CGCompleteDisplayConfiguration` in
+/// process (e.g. `--detach-primary`), CoreGraphics can freeze this process's
+/// own `CGDisplayBounds` on the pre-resize size even after WindowServer
+/// applies a new virtual-display mode. Input and cursor mapping read this
+/// live table so mouse coordinates stay 1:1 with the real display bounds.
+static LIVE_BOUNDS: std::sync::Mutex<Vec<(u32, (f64, f64, f64, f64))>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Record freshly observed display bounds `(ox, oy, w, h)` in global points.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn record_display_bounds(id: u32, bounds: (f64, f64, f64, f64)) {
+    if bounds.2 <= 0.0 || bounds.3 <= 0.0 {
+        return;
+    }
+    let id = current_id(id);
+    let mut table = LIVE_BOUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, slot)) = table.iter_mut().find(|(k, _)| *k == id) {
+        *slot = bounds;
+    } else {
+        table.push((id, bounds));
+    }
+}
+
+/// Return the latest verified global-space bounds `(ox, oy, w, h)` for `id`,
+/// if recorded.
+pub fn live_bounds(id: u32) -> Option<(f64, f64, f64, f64)> {
+    let id = current_id(id);
+    let table = LIVE_BOUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    table.iter().find(|(k, _)| *k == id).map(|&(_, b)| b)
+}
+
+/// Parse the stdout of `--query-display-bounds`:
+/// `ox,oy,w,h,pixel_width,main_display_id`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_queried_bounds(s: &str) -> Option<(f64, f64, f64, f64, Option<u32>, u32)> {
+    let parts: Vec<&str> = s.trim().split(',').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let ox: f64 = parts[0].parse().ok()?;
+    let oy: f64 = parts[1].parse().ok()?;
+    let w: f64 = parts[2].parse().ok()?;
+    let h: f64 = parts[3].parse().ok()?;
+    let px_w: u32 = parts[4].parse().ok()?;
+    let main_id: u32 = parts[5].parse().ok()?;
+    Some((ox, oy, w, h, (px_w > 0).then_some(px_w), main_id))
 }
 
 /// Wakes a sleeping display the way a local keypress does, without unlocking.
@@ -632,6 +684,88 @@ mod macos {
     /// configuration for the login session instead of the helper's own
     /// lifetime (see `arrange_displays_for_session`).
     pub const FOR_SESSION_ARG: &str = "--for-session";
+
+    /// First argument that turns the binary into a one-shot helper: query a
+    /// display's current global bounds, pixel width, and main display id from
+    /// a fresh CoreGraphics connection and print `ox,oy,w,h,px_w,main_id`.
+    pub const QUERY_BOUNDS_ARG: &str = "--query-display-bounds";
+
+    /// Body of the bounds-query helper process. Returns its exit code.
+    pub fn run_query_bounds_helper(spec: &str) -> i32 {
+        let Ok(id) = spec.trim().parse::<u32>() else {
+            eprintln!("{QUERY_BOUNDS_ARG}: expected numeric display id, got {spec:?}");
+            return 2;
+        };
+        let d = CGDisplay::new(id);
+        let b = d.bounds();
+        let px_w = d
+            .display_mode()
+            .map(|m| m.pixel_width() as u32)
+            .unwrap_or(0);
+        let main_id = CGDisplay::main().id;
+        println!(
+            "{},{},{},{},{},{}",
+            b.origin.x, b.origin.y, b.size.width, b.size.height, px_w, main_id
+        );
+        0
+    }
+
+    /// Query a display's live bounds `(ox, oy, w, h, pixel_width, main_id)`
+    /// in a fresh helper process so an in-process `CGCompleteDisplayConfiguration`
+    /// (such as `--detach-primary`) cannot freeze our view of WindowServer.
+    fn query_bounds_out_of_process(display: u32) -> Result<(f64, f64, f64, f64, Option<u32>, u32)> {
+        #[cfg(test)]
+        {
+            let d = CGDisplay::new(display);
+            let b = d.bounds();
+            let px_w = d
+                .display_mode()
+                .map(|m| m.pixel_width() as u32)
+                .filter(|&px| px > 0);
+            return Ok((
+                b.origin.x,
+                b.origin.y,
+                b.size.width,
+                b.size.height,
+                px_w,
+                CGDisplay::main().id,
+            ));
+        }
+        #[cfg(not(test))]
+        {
+            let exe = std::env::current_exe().context("locating the macrdp binary")?;
+            let out = std::process::Command::new(exe)
+                .arg(QUERY_BOUNDS_ARG)
+                .arg(display.to_string())
+                .output()
+                .context("starting the display-bounds helper")?;
+            if !out.status.success() {
+                return Err(anyhow!(
+                    "display-bounds helper failed ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            super::parse_queried_bounds(&stdout).ok_or_else(|| {
+                anyhow!("display-bounds helper returned unparseable output: {stdout:?}")
+            })
+        }
+    }
+
+    /// Query fresh global bounds for `display_id` out-of-process and record
+    /// them in the shared live-bounds table used by input and cursor mapping.
+    pub fn refresh_live_bounds(display_id: u32) -> Option<(f64, f64, f64, f64)> {
+        let id = super::current_id(display_id);
+        let (ox, oy, w, h, _, _) = query_bounds_out_of_process(id).ok()?;
+        if w > 0.0 && h > 0.0 {
+            let bounds = (ox, oy, w, h);
+            super::record_display_bounds(id, bounds);
+            Some(bounds)
+        } else {
+            None
+        }
+    }
 
     /// Body of the arrange helper process. Returns its exit code.
     pub fn run_arrange_helper(spec: &str, for_session: bool) -> i32 {
@@ -985,6 +1119,15 @@ mod macos {
                 ui_scale,
                 mode_px: (width, height),
             };
+            super::record_display_bounds(
+                id,
+                (
+                    bounds.origin.x,
+                    bounds.origin.y,
+                    bounds.size.width,
+                    bounds.size.height,
+                ),
+            );
             vd.record_scale(mode_w);
             Ok(vd)
         }
@@ -1158,10 +1301,19 @@ mod macos {
         /// Re-reads the display's position and size after something else
         /// moved it (a multi-monitor arrangement).
         pub fn refresh_bounds(&mut self) {
+            if let Some((ox, oy, w, h)) = refresh_live_bounds(self.display_id) {
+                self.origin_pts = (ox, oy);
+                self.size_pts = (w, h);
+                return;
+            }
             let b = CGDisplay::new(self.display_id).bounds();
             if b.size.width > 0.0 && b.size.height > 0.0 {
                 self.origin_pts = (b.origin.x, b.origin.y);
                 self.size_pts = (b.size.width, b.size.height);
+                super::record_display_bounds(
+                    self.display_id,
+                    (b.origin.x, b.origin.y, b.size.width, b.size.height),
+                );
             }
         }
 
@@ -1207,9 +1359,7 @@ mod macos {
             if !taken {
                 // The caller keeps serving from the display's current mode,
                 // so report where it really is.
-                let b = CGDisplay::new(self.display_id).bounds();
-                self.origin_pts = (b.origin.x, b.origin.y);
-                self.size_pts = (b.size.width, b.size.height);
+                self.refresh_bounds();
                 return Err(anyhow!(
                     "virtual display didn't take the mode for {mode_w}x{mode_h} points"
                 ));
@@ -1244,8 +1394,7 @@ mod macos {
         /// a HiDPI display, the 1:1 one otherwise. False when it isn't listed
         /// or didn't land.
         fn select_mode(&mut self, mode_w: u32, mode_h: u32) -> bool {
-            let before = CGDisplay::new(self.display_id).bounds().size;
-            let before = (before.width as u32, before.height as u32);
+            let before = (self.size_pts.0 as u32, self.size_pts.1 as u32);
             let pixel_w = if self.hidpi { 2 * mode_w } else { mode_w };
             let landed = select_mode_out_of_process(self.display_id, mode_w, mode_h, pixel_w)
                 .and_then(|listed| {
@@ -1278,8 +1427,7 @@ mod macos {
         /// Apply one mode and wait (up to 3 s) for the WindowServer to show
         /// it, reporting what it landed on. Refreshes the cached bounds.
         fn apply_and_wait(&mut self, mode_w: u32, mode_h: u32) -> Result<Landed> {
-            let before = CGDisplay::new(self.display_id).bounds().size;
-            let before = (before.width as u32, before.height as u32);
+            let before = (self.size_pts.0 as u32, self.size_pts.1 as u32);
             self.handle
                 .as_ref()
                 .context("virtual display handle released")?
@@ -1291,23 +1439,72 @@ mod macos {
         /// Wait (up to 3 s) for the WindowServer to show a just-applied
         /// `mode_w × mode_h`-point mode, reporting what it landed on.
         /// Refreshes the cached bounds.
+        ///
+        /// Checks in-process `CGDisplayBounds` first; if that hasn't moved
+        /// (which happens on macOS 26.6.2 after `--detach-primary` calls
+        /// `CGCompleteDisplayConfiguration` in-process), falls back to an
+        /// out-of-process bounds query so live resizes still land immediately
+        /// and update `LIVE_BOUNDS` for input mapping.
         fn wait_landed(&mut self, before: (u32, u32), mode_w: u32, mode_h: u32) -> Result<Landed> {
             let start = std::time::Instant::now();
             let deadline = start + Duration::from_secs(3);
+            let mut last_oop: Option<std::time::Instant> = None;
             loop {
                 let bounds = CGDisplay::new(self.display_id).bounds();
-                let (bw, bh) = (bounds.size.width as u32, bounds.size.height as u32);
-                let landed = classify_landing(
+                let mut ox = bounds.origin.x;
+                let mut oy = bounds.origin.y;
+                let mut sw = bounds.size.width;
+                let mut sh = bounds.size.height;
+                let mut px_w = self.pixel_width();
+
+                let mut bw = sw as u32;
+                let mut bh = sh as u32;
+                let mut landed = classify_landing(
                     self.hidpi,
                     (mode_w, mode_h),
                     (bw, bh),
-                    self.pixel_width(),
+                    px_w,
                     (bw, bh) != before,
                     start.elapsed() >= SETTLE,
                 );
+
+                // If in-process CGDisplayBounds didn't see the target size yet,
+                // ask a fresh helper process (at most every ~150 ms) in case
+                // our in-process CoreGraphics cache is frozen.
+                let needs_oop = !matches!(landed, Some(Landed::Exact | Landed::OneToOne));
+                let oop_due =
+                    last_oop.is_none_or(|t| t.elapsed() >= Duration::from_millis(150));
+                if needs_oop && oop_due {
+                    last_oop = Some(std::time::Instant::now());
+                    if let Ok((qox, qoy, qw, qh, qpx, _)) =
+                        query_bounds_out_of_process(self.display_id)
+                    {
+                        if qw > 0.0 && qh > 0.0 {
+                            ox = qox;
+                            oy = qoy;
+                            sw = qw;
+                            sh = qh;
+                            if qpx.is_some() {
+                                px_w = qpx;
+                            }
+                            bw = sw as u32;
+                            bh = sh as u32;
+                            landed = classify_landing(
+                                self.hidpi,
+                                (mode_w, mode_h),
+                                (bw, bh),
+                                px_w,
+                                (bw, bh) != before,
+                                start.elapsed() >= SETTLE,
+                            );
+                        }
+                    }
+                }
+
                 if let Some(landed) = landed {
-                    self.origin_pts = (bounds.origin.x, bounds.origin.y);
-                    self.size_pts = (bounds.size.width, bounds.size.height);
+                    self.origin_pts = (ox, oy);
+                    self.size_pts = (sw, sh);
+                    super::record_display_bounds(self.display_id, (ox, oy, sw, sh));
                     return Ok(landed);
                 }
                 if std::time::Instant::now() >= deadline {
@@ -1315,8 +1512,8 @@ mod macos {
                         "virtual display mode applied but CGDisplayBounds still reports \
                          {}x{} (expected {mode_w}x{mode_h}) after 3s — WindowServer hasn't \
                          picked up the new mode",
-                        bounds.size.width,
-                        bounds.size.height,
+                        sw,
+                        sh,
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -1335,14 +1532,24 @@ mod macos {
         /// if the vd is already main at `(0, 0)`. Returns whether it had to move.
         pub fn reanchor_as_main(&mut self) -> Result<bool> {
             let vd = CGDisplay::new(self.display_id);
-            let b = vd.bounds();
-            let origin = (b.origin.x.round() as i32, b.origin.y.round() as i32);
-            let main_id = CGDisplay::main().id;
+            let (origin, main_id, sw, sh) =
+                if let Ok((ox, oy, w, h, _, mid)) = query_bounds_out_of_process(self.display_id) {
+                    ((ox.round() as i32, oy.round() as i32), mid, w, h)
+                } else {
+                    let b = vd.bounds();
+                    (
+                        (b.origin.x.round() as i32, b.origin.y.round() as i32),
+                        CGDisplay::main().id,
+                        b.size.width,
+                        b.size.height,
+                    )
+                };
             if origin == (0, 0) && main_id == self.display_id {
                 tracing::debug!(
                     display_id = self.display_id,
                     "virtual display still main at (0,0) after re-mode — no re-anchor needed"
                 );
+                super::record_display_bounds(self.display_id, (0.0, 0.0, sw, sh));
                 return Ok(false);
             }
             tracing::info!(
@@ -1361,6 +1568,7 @@ mod macos {
             vd.complete_configuration(&config, CGConfigureOption::ConfigureForAppOnly)
                 .map_err(|e| anyhow!("CGCompleteDisplayConfiguration (re-anchor): CGError {e}"))?;
             self.origin_pts = (0.0, 0.0);
+            super::record_display_bounds(self.display_id, (0.0, 0.0, sw, sh));
             Ok(true)
         }
     }
@@ -1606,6 +1814,7 @@ mod macos {
                 detached_count = detached.len(),
                 "physical displays detached"
             );
+            let _ = refresh_live_bounds(virtual_display_id);
 
             Ok(Self {
                 virtual_id: virtual_display_id,
@@ -1734,6 +1943,7 @@ mod macos {
                     detached_count = self.detached.len(),
                     "re-enabled detached displays and restored layout"
                 );
+                let _ = refresh_live_bounds(self.virtual_id);
             }
         }
     }
@@ -2801,6 +3011,10 @@ mod stub {
         false
     }
 
+    pub fn refresh_live_bounds(_display_id: u32) -> Option<(f64, f64, f64, f64)> {
+        None
+    }
+
     pub struct VirtualDisplay;
 
     impl VirtualDisplay {
@@ -3001,6 +3215,28 @@ mod tests {
         // A fixed policy ignores the client.
         assert!(!HidpiPolicy::On.observe_client_scale(Some(100)));
         assert_eq!(HidpiPolicy::On.ui_scale(), 2);
+    }
+
+    #[test]
+    fn queried_bounds_roundtrip_and_live_table() {
+        assert_eq!(
+            parse_queried_bounds("0,0,2550,1353,2550,35\n"),
+            Some((0.0, 0.0, 2550.0, 1353.0, Some(2550), 35))
+        );
+        assert_eq!(
+            parse_queried_bounds("-1920.5,0,1920,1080,0,1"),
+            Some((-1920.5, 0.0, 1920.0, 1080.0, None, 1))
+        );
+        assert_eq!(parse_queried_bounds("bad"), None);
+
+        let fake_id = 99_991;
+        record_display_bounds(fake_id, (0.0, 0.0, 2550.0, 1353.0));
+        assert_eq!(live_bounds(fake_id), Some((0.0, 0.0, 2550.0, 1353.0)));
+        record_display_bounds(fake_id, (0.0, 0.0, 1600.0, 900.0));
+        assert_eq!(live_bounds(fake_id), Some((0.0, 0.0, 1600.0, 900.0)));
+        // Non-positive dimensions are ignored.
+        record_display_bounds(fake_id, (0.0, 0.0, 0.0, 900.0));
+        assert_eq!(live_bounds(fake_id), Some((0.0, 0.0, 1600.0, 900.0)));
     }
 
     /// Live check of the HiDPI re-mode rules against the real WindowServer.

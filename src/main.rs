@@ -2757,6 +2757,12 @@ fn main() -> Result<()> {
                 let for_session = argv.next().as_deref() == Some(virtual_display::FOR_SESSION_ARG);
                 std::process::exit(virtual_display::run_arrange_helper(&spec, for_session));
             }
+            // Fresh out-of-process CGDisplayBounds query (see
+            // `virtual_display::QUERY_BOUNDS_ARG`).
+            Some(virtual_display::QUERY_BOUNDS_ARG) => {
+                let spec = argv.next().unwrap_or_default();
+                std::process::exit(virtual_display::run_query_bounds_helper(&spec));
+            }
             _ => {}
         }
     }
