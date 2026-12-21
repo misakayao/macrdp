@@ -61,6 +61,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             self?.refreshGlyph()
         }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(languageDidChange),
+            name: L10n.didChangeNotification,
+            object: nil
+        )
         // Bring an installed agent's plist up to date (e.g. add ProcessType).
         // No reload: that would end a connected session. launchd reads the new
         // plist at the next login, or at the next Start/Restart.
@@ -98,10 +104,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let blocked = running && authStatus() != nil
         statusItem.button?.alphaValue = running && !blocked ? 1.0 : 0.4
         statusItem.button?.toolTip = blocked
-            ? "macrdp: waiting for a valid password"
+            ? L10n.t("macrdp: waiting for a valid password", "macrdp：等待有效密码")
             : running
-            ? "macrdp: running (pid \(st.pid!))"
-            : (st.loaded ? "macrdp: stopped" : "macrdp: not installed")
+            ? L10n.t("macrdp: running (pid \(st.pid!))", "macrdp：运行中 (pid \(st.pid!))")
+            : (st.loaded ? L10n.t("macrdp: stopped", "macrdp：已停止") : L10n.t("macrdp: not installed", "macrdp：未安装"))
     }
 
     // MARK: - Server status (parsed from the log)
@@ -138,8 +144,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func authStatus() -> String? {
         guard let text = try? String(contentsOf: authStatusURL, encoding: .utf8) else { return nil }
         switch text.split(separator: "\n").first.map(String.init) {
-        case "wrong-password": return "The password in the Keychain is wrong"
-        case "no-password": return "No password in the Keychain"
+        case "wrong-password": return L10n.t("The password in the Keychain is wrong", "钥匙串中的账户密码不正确")
+        case "no-password": return L10n.t("No password in the Keychain", "钥匙串中尚未保存密码")
         default: return nil
         }
     }
@@ -149,9 +155,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for raw in logTail().reversed() {
             let line = raw.replacingOccurrences(
                 of: "\u{1b}\\[[0-9;]*m", with: "", options: .regularExpression)
-            if line.contains("authentication failed") { return "Login failed — check the account password" }
-            if line.contains("Address already in use") { return "Port in use — another server is bound to :3390" }
-            if line.contains("panicked") { return "Server crashed — see Open Logs" }
+            if line.contains("authentication failed") {
+                return L10n.t("Login failed — check the account password", "登录失败 — 请检查账户密码")
+            }
+            if line.contains("Address already in use") {
+                return L10n.t("Port in use — another server is bound to the RDP port", "端口被占用 — 已有其他服务占用了监听端口")
+            }
+            if line.contains("panicked") {
+                return L10n.t("Server crashed — see Open Logs", "服务异常退出 — 请查看日志")
+            }
         }
         return nil
     }
@@ -160,16 +172,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) { rebuildMenu() }
 
+    @objc func languageDidChange() {
+        installMainMenu()
+        rebuildMenu()
+        refreshGlyph()
+        settingsWindowController?.updateLocalizedTitle()
+    }
+
+    @objc func selectLanguage(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let lang = AppLanguage(rawValue: raw) else { return }
+        L10n.shared.language = lang
+    }
+
     func rebuildMenu() {
         guard let menu = statusItem.menu else { return }
         menu.removeAllItems()
 
         let st = agentState()
         let header: String
-        if !st.loaded { header = "macrdp — not installed" }
-        else if st.pid != nil, authStatus() != nil { header = "macrdp — waiting for a valid password" }
-        else if let pid = st.pid { header = "macrdp — running (pid \(pid))" }
-        else { header = "macrdp — stopped" }
+        if !st.loaded { header = L10n.t("macrdp — not installed", "macrdp — 未安装") }
+        else if st.pid != nil, authStatus() != nil {
+            header = L10n.t("macrdp — waiting for a valid password", "macrdp — 等待有效密码")
+        }
+        else if let pid = st.pid { header = L10n.t("macrdp — running (pid \(pid))", "macrdp — 运行中 (pid \(pid))") }
+        else { header = L10n.t("macrdp — stopped", "macrdp — 已停止") }
         let h = NSMenuItem(title: header, action: nil, keyEquivalent: "")
         h.isEnabled = false
         menu.addItem(h)
@@ -184,25 +211,40 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let e = NSMenuItem(title: "⚠️ \(why)", action: nil, keyEquivalent: "")
             e.isEnabled = false
             menu.addItem(e)
-            menu.addItem(item("Re-enter Password…", #selector(fixPassword)))
+            menu.addItem(item(L10n.t("Re-enter Password…", "重新输入密码…"), #selector(fixPassword)))
         }
         menu.addItem(.separator())
 
         // Show the tabbed Settings window (where all the config options now live).
-        menu.addItem(item("Show macrdp…", #selector(showSettings)))
+        menu.addItem(item(L10n.t("Show macrdp…", "打开 macrdp 设置…"), #selector(showSettings)))
         menu.addItem(.separator())
 
         let running = st.pid != nil
         if running {
-            menu.addItem(item("Stop", #selector(stop)))
-            menu.addItem(item("Restart", #selector(restart)))
+            menu.addItem(item(L10n.t("Stop", "停止服务"), #selector(stop)))
+            menu.addItem(item(L10n.t("Restart", "重启服务"), #selector(restart)))
         } else {
             // Start self-installs the LaunchAgent + onboards the password on
             // first run, so it's always actionable (no Terminal step needed).
-            menu.addItem(item(st.loaded ? "Start" : "Start (first run sets up)", #selector(start)))
+            menu.addItem(item(
+                st.loaded ? L10n.t("Start", "启动服务") : L10n.t("Start (first run sets up)", "启动（首次运行将自动安装）"),
+                #selector(start)
+            ))
         }
         menu.addItem(.separator())
-        menu.addItem(item("Quit Controller", #selector(quit)))
+        let langParent = NSMenuItem(title: L10n.t("Language / 语言", "语言 / Language"), action: nil, keyEquivalent: "")
+        let langMenu = NSMenu()
+        for lang in AppLanguage.allCases {
+            let mi = NSMenuItem(title: lang.menuTitle, action: #selector(selectLanguage(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = lang.rawValue
+            mi.state = (L10n.shared.language == lang) ? .on : .off
+            langMenu.addItem(mi)
+        }
+        langParent.submenu = langMenu
+        menu.addItem(langParent)
+        menu.addItem(.separator())
+        menu.addItem(item(L10n.t("Quit Controller", "退出控制器"), #selector(quit)))
     }
 
     func item(_ title: String, _ sel: Selector) -> NSMenuItem {
@@ -217,9 +259,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Self-install on first run: locate the server app, onboard the Keychain
         // password, write + register the LaunchAgent — no Terminal step needed.
         guard let serverApp = locateServerApp() else {
-            alert(style: .warning, "Can't find macrdp.app",
-                  "Move both macrdp.app and macrdp Controller into /Applications "
-                  + "(or ~/Applications), then click Start again.")
+            alert(style: .warning,
+                  L10n.t("Can't find macrdp.app", "找不到 macrdp.app"),
+                  L10n.t(
+                      "Move both macrdp.app and macrdp Controller into /Applications "
+                          + "(or ~/Applications), then click Start again.",
+                      "请将 macrdp.app 和 macrdp Controller 都移入 /Applications（或 ~/Applications），然后再次点击启动。"
+                  ))
             return
         }
         if !hasKeychainPassword() {
@@ -384,14 +430,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @discardableResult
     func promptAndStorePassword() -> Bool {
         let a = NSAlert()
-        a.messageText = "Enter your macOS account password"
-        a.informativeText = "macrdp authenticates RDP clients against your Mac account and "
-            + "starts headless via launchd, so the password is stored in your login Keychain. "
-            + "It never leaves this Mac."
-        a.addButton(withTitle: "Save")
-        a.addButton(withTitle: "Cancel")
+        a.messageText = L10n.t("Enter your macOS account password", "输入你的 macOS 账户密码")
+        a.informativeText = L10n.t(
+            "macrdp authenticates RDP clients against your Mac account and "
+                + "starts headless via launchd, so the password is stored in your login Keychain. "
+                + "It never leaves this Mac.",
+            "macrdp 使用你的 Mac 账户校验 RDP 客户端登录，并通过 launchd 在后台无界面启动，因此需要将密码保存在本地登录钥匙串中（不会离开本机）。"
+        )
+        a.addButton(withTitle: L10n.t("Save", "保存"))
+        a.addButton(withTitle: L10n.t("Cancel", "取消"))
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.placeholderString = "Account password for \(NSUserName())"
+        field.placeholderString = L10n.t("Account password for \(NSUserName())", "\(NSUserName()) 的账户密码")
         a.accessoryView = field
         a.window.initialFirstResponder = field
         NSApp.activate(ignoringOtherApps: true)
@@ -399,15 +448,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Check it before saving (#266): a mistyped password stored here used to
         // send the server into a restart loop of failed logins.
         if verifyAccountPassword(field.stringValue) == false {
-            alert(style: .warning, "That password isn't right",
-                  "It doesn't match the macOS account \(NSUserName()). Nothing was saved; try again.")
+            alert(style: .warning,
+                  L10n.t("That password isn't right", "密码不正确"),
+                  L10n.t(
+                      "It doesn't match the macOS account \(NSUserName()). Nothing was saved; try again.",
+                      "该密码与 macOS 账户 \(NSUserName()) 不匹配，未保存，请重试。"
+                  ))
             return promptAndStorePassword()
         }
         let r = run("/usr/bin/security",
                     ["add-generic-password", "-U", "-s", "macrdp", "-a", NSUserName(),
                      "-w", field.stringValue])
         if r.code != 0 {
-            alert(style: .critical, "Couldn't save password", "Keychain returned an error.")
+            alert(style: .critical,
+                  L10n.t("Couldn't save password", "无法保存密码"),
+                  L10n.t("Keychain returned an error.", "写入钥匙串时发生错误。"))
             return false
         }
         return true
@@ -442,12 +497,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func remindPermissions() {
         let a = NSAlert()
-        a.messageText = "Grant macrdp two permissions"
-        a.informativeText = "macrdp needs Screen Recording (to share the display) and "
-            + "Accessibility (to forward keyboard/mouse). Enable macrdp.app in System "
-            + "Settings → Privacy & Security, then it'll work."
-        a.addButton(withTitle: "Open Privacy Settings")
-        a.addButton(withTitle: "Later")
+        a.messageText = L10n.t("Grant macrdp two permissions", "请授予 macrdp 两项系统权限")
+        a.informativeText = L10n.t(
+            "macrdp needs Screen Recording (to share the display) and "
+                + "Accessibility (to forward keyboard/mouse). Enable macrdp.app in System "
+                + "Settings → Privacy & Security, then it'll work.",
+            "macrdp 需要「录屏与系统录音」（共享画面）和「辅助功能」（转发键鼠输入）。请在「系统设置 → 隐私与安全性」中勾选 macrdp.app。"
+        )
+        a.addButton(withTitle: L10n.t("Open Privacy Settings", "打开隐私设置"))
+        a.addButton(withTitle: L10n.t("Later", "稍后"))
         NSApp.activate(ignoringOtherApps: true)
         if a.runModal() == .alertFirstButtonReturn { openScreenRecording() }
     }
@@ -457,7 +515,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.alertStyle = style
         a.messageText = message
         a.informativeText = info
-        a.addButton(withTitle: "OK")
+        a.addButton(withTitle: L10n.t("OK", "好"))
         NSApp.activate(ignoringOtherApps: true)
         _ = a.runModal()
     }
@@ -517,15 +575,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func pickUsbTrigger() -> TriggerChoice {
         let devices = usbDevices()
         let a = NSAlert()
-        a.messageText = "Choose the USB trigger device"
-        a.informativeText = "macOS loads the smart-card driver only while a USB device with a "
-            + "matching ID is plugged in. Pick the device you'll keep attached as the trigger "
-            + "(any USB stick works), or choose \u{201C}Keep default trigger\u{201D} to leave it "
-            + "unchanged."
-        a.addButton(withTitle: "Install")
-        a.addButton(withTitle: "Cancel")
+        a.messageText = L10n.t("Choose the USB trigger device", "选择 USB 触发设备")
+        a.informativeText = L10n.t(
+            "macOS loads the smart-card driver only while a USB device with a "
+                + "matching ID is plugged in. Pick the device you'll keep attached as the trigger "
+                + "(any USB stick works), or choose \u{201C}Keep default trigger\u{201D} to leave it "
+                + "unchanged.",
+            "macOS 仅在插入匹配 ID 的 USB 设备时加载智能卡驱动。请选择常驻连接的触发设备（任意 U 盘均可），或选择「保留默认触发设备」。"
+        )
+        a.addButton(withTitle: L10n.t("Install", "安装"))
+        a.addButton(withTitle: L10n.t("Cancel", "取消"))
         let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 340, height: 26))
-        popup.addItem(withTitle: "Keep default trigger")
+        popup.addItem(withTitle: L10n.t("Keep default trigger", "保留默认触发设备"))
         for d in devices { popup.addItem(withTitle: "\(d.label)  —  \(d.vid):\(d.pid)") }
         a.accessoryView = popup
         a.window.initialFirstResponder = popup
@@ -548,18 +609,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let a = NSAlert()
             a.messageText = msg
             a.informativeText = info
-            a.addButton(withTitle: "OK")
+            a.addButton(withTitle: L10n.t("OK", "好"))
             NSApp.activate(ignoringOtherApps: true)
             _ = a.runModal()
         }
         guard let app = locateServerApp() else {
-            say("macrdp.app not found", "Install macrdp.app first, then run this again.")
+            say(L10n.t("macrdp.app not found", "找不到 macrdp.app"),
+                L10n.t("Install macrdp.app first, then run this again.", "请先安装 macrdp.app，再重试。"))
             return
         }
         let installer = app.appendingPathComponent("Contents/Resources/install-ifd-handler.sh").path
         guard FileManager.default.fileExists(atPath: installer) else {
-            say("Installer not found",
-                "This macrdp.app build doesn't bundle the smart-card handler installer.")
+            say(L10n.t("Installer not found", "找不到安装脚本"),
+                L10n.t("This macrdp.app build doesn't bundle the smart-card handler installer.",
+                       "当前 macrdp.app 未包含智能卡驱动安装脚本。"))
             return
         }
         var env: [String: String] = [:]
@@ -574,14 +637,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let out = run("/bin/bash", [installer], env: env)
         if out.code == 0 {
-            let trigger = picked.map { "the chosen trigger device (\($0))" } ?? "the USB trigger device"
-            say("Smart-card handler installed",
-                "Unplug/replug \(trigger) so macOS loads the driver, and make sure "
-                    + "the connecting client redirects its smart card.")
+            let triggerEn = picked.map { "the chosen trigger device (\($0))" } ?? "the USB trigger device"
+            let triggerZh = picked.map { "所选触发设备（\($0)）" } ?? "USB 触发设备"
+            say(L10n.t("Smart-card handler installed", "智能卡驱动已安装"),
+                L10n.t(
+                    "Unplug/replug \(triggerEn) so macOS loads the driver, and make sure "
+                        + "the connecting client redirects its smart card.",
+                    "请重新插拔\(triggerZh)以让 macOS 加载驱动，并确保远程客户端已开启智能卡重定向。"
+                ))
         } else {
-            say("Install failed",
+            say(L10n.t("Install failed", "安装失败"),
                 out.stdout.isEmpty
-                    ? "The installer exited with code \(out.code)." : String(out.stdout.suffix(800)))
+                    ? L10n.t("The installer exited with code \(out.code).", "安装程序退出，错误码：\(out.code)。")
+                    : String(out.stdout.suffix(800)))
         }
     }
 
@@ -616,12 +684,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard readConfig()["ENABLE_SMARTCARD_REDIRECTION"] == "1",
               smartcardHandlerStatus() == .updateRequired else { return }
         let a = NSAlert()
-        a.messageText = "Update the smart-card handler"
-        a.informativeText = "This version of macrdp talks to the smart-card handler in a new, "
-            + "more private way. The installed handler is older, so redirected smart cards won't "
-            + "work until it's updated (one admin prompt)."
-        a.addButton(withTitle: "Update…")
-        a.addButton(withTitle: "Later")
+        a.messageText = L10n.t("Update the smart-card handler", "更新智能卡驱动")
+        a.informativeText = L10n.t(
+            "This version of macrdp talks to the smart-card handler in a new, "
+                + "more private way. The installed handler is older, so redirected smart cards won't "
+                + "work until it's updated (one admin prompt).",
+            "当前版本的 macrdp 使用了新版智能卡通信协议，已安装的驱动版本较旧，需要更新后才能正常使用（需管理员权限）。"
+        )
+        a.addButton(withTitle: L10n.t("Update…", "立即更新…"))
+        a.addButton(withTitle: L10n.t("Later", "稍后"))
         NSApp.activate(ignoringOtherApps: true)
         if a.runModal() == .alertFirstButtonReturn {
             installSmartcardHandler()
@@ -660,16 +731,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// bundles, via its embedded installer — one admin prompt, then Core Audio
     /// restarts so the device appears.
     @objc func installMicDriver() {
-        runMicInstaller(args: [], done: "“macrdp Microphone” is installed",
-                        info: "Turn on Microphone redirection and apply, then have the client redirect "
-                            + "its mic (mstsc: Local Resources → Remote audio → Settings → Record from "
-                            + "this computer; FreeRDP: /microphone).")
+        runMicInstaller(
+            args: [],
+            done: L10n.t("“macrdp Microphone” is installed", "“macrdp 麦克风”驱动已安装"),
+            info: L10n.t(
+                "Turn on Microphone redirection and apply, then have the client redirect "
+                    + "its mic (mstsc: Local Resources → Remote audio → Settings → Record from "
+                    + "this computer; FreeRDP: /microphone).",
+                "请开启「麦克风重定向」并点击应用，然后在客户端开启麦克风重定向（mstsc：本地资源 → 远程音频 → 设置 → 从此计算机录制；FreeRDP：/microphone）。"
+            )
+        )
     }
 
     /// Remove the driver — one admin prompt; Core Audio restarts.
     @objc func removeMicDriver() {
-        runMicInstaller(args: ["--uninstall"], done: "“macrdp Microphone” is removed",
-                        info: "It no longer appears as an input device.")
+        runMicInstaller(
+            args: ["--uninstall"],
+            done: L10n.t("“macrdp Microphone” is removed", "“macrdp 麦克风”驱动已卸载"),
+            info: L10n.t("It no longer appears as an input device.", "它已从系统音频输入设备中移除。")
+        )
     }
 
     private func runMicInstaller(args: [String], done: String, info: String) {
@@ -677,27 +757,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let a = NSAlert()
             a.messageText = msg
             a.informativeText = info
-            a.addButton(withTitle: "OK")
+            a.addButton(withTitle: L10n.t("OK", "好"))
             NSApp.activate(ignoringOtherApps: true)
             _ = a.runModal()
         }
         guard let app = locateServerApp() else {
-            say("macrdp.app not found", "Install macrdp.app first, then run this again.")
+            say(L10n.t("macrdp.app not found", "找不到 macrdp.app"),
+                L10n.t("Install macrdp.app first, then run this again.", "请先安装 macrdp.app，再重试。"))
             return
         }
         let installer = app.appendingPathComponent("Contents/Resources/install-audio-plugin.sh").path
         guard FileManager.default.fileExists(atPath: installer) else {
-            say("Installer not found",
-                "This macrdp.app build doesn't bundle the macrdp Microphone driver.")
+            say(L10n.t("Installer not found", "找不到安装脚本"),
+                L10n.t("This macrdp.app build doesn't bundle the macrdp Microphone driver.",
+                       "当前 macrdp.app 未包含 macrdp 麦克风驱动。"))
             return
         }
         let out = run("/bin/bash", [installer] + args)
         if out.code == 0 {
             say(done, info)
         } else {
-            say("That didn’t work",
+            say(L10n.t("That didn’t work", "操作失败"),
                 out.stdout.isEmpty
-                    ? "The installer exited with code \(out.code)." : String(out.stdout.suffix(800)))
+                    ? L10n.t("The installer exited with code \(out.code).", "安装程序退出，错误码：\(out.code)。")
+                    : String(out.stdout.suffix(800)))
         }
     }
 
@@ -722,27 +805,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// (config value, menu label) for the keyboard-layout picker. The empty
     /// value = no translation (positional keycodes / US ANSI). Values match the
     /// short names `--keyboard-layout` accepts.
-    static let keyboardLayouts: [(String, String)] = [
-        ("", "US / default (no translation)"),
-        ("british", "British"),
-        ("french", "French (AZERTY)"),
-        ("german", "German (QWERTZ)"),
-        ("swissgerman", "Swiss German"),
-        ("spanish", "Spanish"),
-        ("italian", "Italian"),
-        ("portuguese", "Portuguese"),
-        ("brazilian", "Portuguese (Brazil)"),
-        ("dutch", "Dutch"),
-        ("belgian", "Belgian"),
-        ("swedish", "Swedish"),
-        ("norwegian", "Norwegian"),
-        ("danish", "Danish"),
-        ("finnish", "Finnish"),
-        ("russian", "Russian"),
-        ("polish", "Polish"),
-        ("czech", "Czech"),
-        ("hungarian", "Hungarian"),
-    ]
+    static var keyboardLayouts: [(String, String)] {
+        [
+            ("", L10n.t("US / default (no translation)", "美式 / 默认（自动检测）")),
+            ("british", L10n.t("British", "英式 (British)")),
+            ("french", L10n.t("French (AZERTY)", "法语 (AZERTY)")),
+            ("german", L10n.t("German (QWERTZ)", "德语 (QWERTZ)")),
+            ("swissgerman", L10n.t("Swiss German", "瑞士德语")),
+            ("spanish", L10n.t("Spanish", "西班牙语")),
+            ("italian", L10n.t("Italian", "意大利语")),
+            ("portuguese", L10n.t("Portuguese", "葡萄牙语")),
+            ("brazilian", L10n.t("Portuguese (Brazil)", "巴西葡萄牙语")),
+            ("dutch", L10n.t("Dutch", "荷兰语")),
+            ("belgian", L10n.t("Belgian", "比利时语")),
+            ("swedish", L10n.t("Swedish", "瑞典语")),
+            ("norwegian", L10n.t("Norwegian", "挪威语")),
+            ("danish", L10n.t("Danish", "丹麦语")),
+            ("finnish", L10n.t("Finnish", "芬兰语")),
+            ("russian", L10n.t("Russian", "俄语")),
+            ("polish", L10n.t("Polish", "波兰语")),
+            ("czech", L10n.t("Czech", "捷克语")),
+            ("hungarian", L10n.t("Hungarian", "匈牙利语")),
+        ]
+    }
 
     /// Re-exec the agent so config.env changes take effect, if it's running.
     func applyIfRunning() {

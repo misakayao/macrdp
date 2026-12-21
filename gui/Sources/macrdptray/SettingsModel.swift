@@ -96,6 +96,15 @@ final class SettingsModel: ObservableObject {
         Binding(get: { self.string(key, default: def) }, set: { self.setString(key, $0) })
     }
 
+    /// True when ScreenCaptureKit converts wide-gamut displays to sRGB (default on).
+    /// Backed by `KEEP_DISPLAY_COLOR_SPACE=0` (on) / `1` (off).
+    var srgbColorSpaceBinding: Binding<Bool> {
+        Binding(
+            get: { !self.bool("KEEP_DISPLAY_COLOR_SPACE", default: false) },
+            set: { self.setBool("KEEP_DISPLAY_COLOR_SPACE", !$0) }
+        )
+    }
+
     // MARK: - Dependent-key constraints (mirror the old menu auto-enable logic)
 
     // Turning a PARENT off is always authoritative — it resets its dependent
@@ -271,7 +280,7 @@ final class SettingsModel: ObservableObject {
     /// user never types it.
     func addExcludeApp() {
         let panel = NSOpenPanel()
-        panel.title = "Choose an app to keep Ctrl unmapped in"
+        panel.title = L10n.t("Choose an app to keep Ctrl unmapped in", "选择不映射 Ctrl 的应用")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false

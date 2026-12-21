@@ -112,14 +112,16 @@ extension AppController {
         let alert = NSAlert()
         switch result {
         case .success("needs-approval"):
-            alert.messageText = "Approve “macrdp Camera”"
-            alert.informativeText =
+            alert.messageText = L10n.t("Approve “macrdp Camera”", "批准“macrdp 摄像头”扩展")
+            alert.informativeText = L10n.t(
                 "macOS blocked the camera extension pending your approval. Open System "
-                + "Settings → Privacy & Security, scroll to the message about system software "
-                + "from your developer identity, and click Allow. Then reconnect a client with a "
-                + "redirected webcam."
-            alert.addButton(withTitle: "Open Privacy & Security")
-            alert.addButton(withTitle: "Later")
+                    + "Settings → Privacy & Security, scroll to the message about system software "
+                    + "from your developer identity, and click Allow. Then reconnect a client with a "
+                    + "redirected webcam.",
+                "macOS 已拦截摄像头系统扩展并等待你的批准。请打开「系统设置 → 隐私与安全性」，滚动到系统软件提示处点击「允许」，然后重新连接开启了摄像头重定向的客户端。"
+            )
+            alert.addButton(withTitle: L10n.t("Open Privacy & Security", "打开隐私与安全性"))
+            alert.addButton(withTitle: L10n.t("Later", "稍后"))
             if alert.runModal() == .alertFirstButtonReturn {
                 if let url = URL(
                     string: "x-apple.systempreferences:com.apple.preference.security?Privacy")
@@ -128,19 +130,23 @@ extension AppController {
                 }
             }
         case .success("reboot-required"):
-            alert.messageText = "Restart to finish"
-            alert.informativeText =
-                "The macrdp Camera extension will finish installing after you restart the Mac."
+            alert.messageText = L10n.t("Restart to finish", "重启 Mac 以完成安装")
+            alert.informativeText = L10n.t(
+                "The macrdp Camera extension will finish installing after you restart the Mac.",
+                "重启 Mac 后，“macrdp 摄像头”系统扩展将完成安装。"
+            )
             alert.runModal()
         case .success:
-            alert.messageText = "macrdp Camera enabled"
-            alert.informativeText =
+            alert.messageText = L10n.t("macrdp Camera enabled", "已启用 macrdp 摄像头")
+            alert.informativeText = L10n.t(
                 "“macrdp Camera” is now available in Photo Booth / Zoom / FaceTime. It shows a "
-                + "test pattern until a client redirects a webcam."
+                    + "test pattern until a client redirects a webcam.",
+                "现在可在 Photo Booth / Zoom / FaceTime 中选择“macrdp Camera”。在客户端重定向摄像头之前会显示测试画面。"
+            )
             alert.runModal()
         case .failure(let error):
             alert.alertStyle = .warning
-            alert.messageText = "Couldn’t enable macrdp Camera"
+            alert.messageText = L10n.t("Couldn’t enable macrdp Camera", "无法启用 macrdp 摄像头")
             alert.informativeText = error.localizedDescription
             alert.runModal()
         }

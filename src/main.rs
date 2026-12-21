@@ -2935,6 +2935,9 @@ fn args_from_config(path: &Path) -> Result<Args> {
     if on("AUTO_UNLOCK", false) {
         argv.push("--auto-unlock".into());
     }
+    if on("ALLOW_SLEEP", false) {
+        argv.push("--allow-sleep".into());
+    }
     if !on("RICH_CLIPBOARD", true) {
         argv.push("--no-rich-clipboard".into());
     }
@@ -3187,6 +3190,12 @@ fn args_from_config(path: &Path) -> Result<Args> {
         // --multi-monitor: the most monitors a mid-session layout may have
         // (CaptureDisplay::monitor_count).
         ("MULTI_MONITOR_MAX", "MACRDP_MULTI_MONITOR_MAX"),
+        // Keep the display's native wide-gamut color space instead of converting
+        // ScreenCaptureKit output to sRGB (0 = convert to sRGB, default).
+        (
+            "KEEP_DISPLAY_COLOR_SPACE",
+            "MACRDP_KEEP_DISPLAY_COLOR_SPACE",
+        ),
     ] {
         if let Some(val) = cfg.get(cfg_key) {
             if !val.is_empty() {
