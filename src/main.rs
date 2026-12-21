@@ -346,6 +346,13 @@ struct Args {
     #[arg(long)]
     allow_sleep: bool,
 
+    /// Pause video and audio streaming automatically after this many seconds
+    /// without client keyboard/mouse input (0 = disabled). Saves tunnel
+    /// bandwidth when the client is locked or idle; any subsequent mouse move
+    /// or keypress resumes immediately without disconnecting.
+    #[arg(long, default_value_t = 0)]
+    idle_pause_secs: u64,
+
     /// Attach a headless virtual display at --width × --height and serve
     /// THAT to the RDP client instead of mirroring the user's primary
     /// panel. Behaves like plugging in an external monitor — the local
@@ -2938,6 +2945,10 @@ fn args_from_config(path: &Path) -> Result<Args> {
     if on("ALLOW_SLEEP", false) {
         argv.push("--allow-sleep".into());
     }
+    if let Some(secs) = cfg.get("IDLE_PAUSE_SECS").filter(|s| !s.is_empty()) {
+        argv.push("--idle-pause-secs".into());
+        argv.push(secs.clone());
+    }
     if !on("RICH_CLIPBOARD", true) {
         argv.push("--no-rich-clipboard".into());
     }
@@ -4273,7 +4284,13 @@ async fn async_main() -> Result<()> {
     // backend (to gate frame emission) and the audio capture (to mute). The
     // server writes a new flag for each connection; `CaptureDisplay::updates`
     // puts that connection's flag into this slot.
-    let display_suppressed = capture::SuppressedFlag::default();
+    let display_suppressed = capture::SuppressedFlag::with_idle_pause_secs(args.idle_pause_secs);
+    if args.idle_pause_secs > 0 {
+        info!(
+            idle_pause_secs = args.idle_pause_secs,
+            "idle auto-pause enabled — video and audio pause after inactivity and resume on any input"
+        );
+    }
 
     // Armed by the capture loop before a reactivation it triggers; cleared per
     // connection by `conn_hooks::AdoptResetHook` so a flag the previous client
@@ -4363,7 +4380,8 @@ async fn async_main() -> Result<()> {
         args.keyboard_layout.clone(),
         Some(keyboard_layout_klid.clone()),
     )?
-    .with_active_monitors(active_monitors.clone());
+    .with_active_monitors(active_monitors.clone())
+    .with_activity_signal(display_suppressed.clone());
     let release_handle = input_handler.release_handle();
     let cliprdr: Box<dyn ironrdp_server::CliprdrServerFactory> = {
         #[cfg(target_os = "macos")]

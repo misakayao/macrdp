@@ -386,6 +386,23 @@ private struct VideoTab: View {
                     "开启自适应后，弱网/丢包时会自动降低码率保证流畅，网络恢复后再回升至上限（仅 H.264 生效）。"
                 ))
                 .font(.caption).foregroundColor(.secondary)
+                Picker(l10n.t("Idle auto-pause", "无操作自动暂停推流"),
+                       selection: model.stringBinding("IDLE_PAUSE_SECS", default: "0")) {
+                    Text(l10n.t("Off", "关闭")).tag("0")
+                    Text(l10n.t("1 minute", "1 分钟")).tag("60")
+                    Text(l10n.t("3 minutes", "3 分钟")).tag("180")
+                    Text(l10n.t("5 minutes", "5 分钟")).tag("300")
+                    Text(l10n.t("10 minutes", "10 分钟")).tag("600")
+                    Text(l10n.t("15 minutes", "15 分钟")).tag("900")
+                    Text(l10n.t("30 minutes", "30 分钟")).tag("1800")
+                }
+                Text(l10n.t(
+                    "Pauses video and audio streaming after this period with no client keyboard/mouse "
+                        + "input to save tunnel bandwidth (without disconnecting). Any mouse move or "
+                        + "keypress resumes immediately.",
+                    "连续超过设定时间无远程键鼠操作时，自动暂停视频和音频推流以节省隧道流量（不断开连接）；任意鼠标移动或按键立即恢复画面。"
+                ))
+                .font(.caption).foregroundColor(.secondary)
             }
             Section {
                 Toggle(l10n.t("HiDPI capture (Retina pixels)", "HiDPI 采集（视网膜物理像素）"),

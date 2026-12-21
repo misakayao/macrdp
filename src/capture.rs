@@ -490,27 +490,101 @@ impl RdpServerDisplayUpdates for CountedUpdates {
     }
 }
 
-/// The current connection's "client minimized" flag.
+/// The current connection's "client minimized" / idle auto-pause flag.
 ///
 /// ironrdp-server makes a new flag for each connection and hands it to
 /// [`CaptureDisplay::updates`] in its `DisplayContext`. `updates` puts it here, so
 /// readers that live for the whole server (the audio capture) see the current
 /// connection's flag.
-#[derive(Clone, Debug, Default)]
-pub struct SuppressedFlag(Arc<std::sync::Mutex<Arc<AtomicBool>>>);
+///
+/// Optionally layers an input-inactivity timer (`idle_timeout_ms > 0`) on top
+/// without mutating ironrdp-server's own `Arc<AtomicBool>`: once no client
+/// keyboard/mouse input arrives for `idle_timeout_ms`, [`load`] returns `true`
+/// so video and audio pause without dropping the RDP session; any subsequent
+/// input calls [`note_activity`] and resumes immediately.
+#[derive(Clone, Debug)]
+pub struct SuppressedFlag {
+    client: Arc<std::sync::Mutex<Arc<AtomicBool>>>,
+    idle_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
+    last_activity_ms: Arc<std::sync::atomic::AtomicU64>,
+    idle_paused: Arc<AtomicBool>,
+}
+
+impl Default for SuppressedFlag {
+    fn default() -> Self {
+        Self::with_idle_pause_secs(0)
+    }
+}
 
 impl SuppressedFlag {
-    /// Makes `flag` the current connection's flag.
+    fn now_ms() -> u64 {
+        static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    pub fn with_idle_pause_secs(secs: u64) -> Self {
+        Self::with_idle_pause_ms(secs.saturating_mul(1000))
+    }
+
+    fn with_idle_pause_ms(timeout_ms: u64) -> Self {
+        Self {
+            client: Arc::new(std::sync::Mutex::new(Arc::new(AtomicBool::new(false)))),
+            idle_timeout_ms: Arc::new(std::sync::atomic::AtomicU64::new(timeout_ms)),
+            last_activity_ms: Arc::new(std::sync::atomic::AtomicU64::new(Self::now_ms())),
+            idle_paused: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Makes `flag` the current connection's flag and resets idle activity.
     pub fn set(&self, flag: Arc<AtomicBool>) {
-        *self.0.lock().unwrap() = flag;
+        *self.client.lock().unwrap_or_else(|e| e.into_inner()) = flag;
+        self.note_activity();
+    }
+
+    /// Record client keyboard/mouse input so the idle timer restarts and any
+    /// active idle auto-pause immediately disengages.
+    pub fn note_activity(&self) {
+        self.last_activity_ms
+            .store(Self::now_ms(), Ordering::Relaxed);
+        if self.idle_paused.swap(false, Ordering::Relaxed) {
+            tracing::info!("idle auto-pause: client input received — resuming video/audio");
+        }
+    }
+
+    /// Whether the idle auto-pause timer has elapsed since the last input.
+    pub fn is_idle_paused(&self) -> bool {
+        let timeout_ms = self.idle_timeout_ms.load(Ordering::Relaxed);
+        if timeout_ms == 0 {
+            return false;
+        }
+        let elapsed = Self::now_ms().saturating_sub(self.last_activity_ms.load(Ordering::Relaxed));
+        if elapsed >= timeout_ms {
+            if !self.idle_paused.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    idle_secs = timeout_ms / 1000,
+                    "idle auto-pause: no client input — pausing video/audio to save bandwidth"
+                );
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn load(&self) -> bool {
-        self.0.lock().unwrap().load(Ordering::Relaxed)
+        self.client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load(Ordering::Relaxed)
+            || self.is_idle_paused()
     }
 
     pub fn clear(&self) {
-        self.0.lock().unwrap().store(false, Ordering::Relaxed);
+        self.client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store(false, Ordering::Relaxed);
+        self.note_activity();
     }
 }
 
@@ -3322,13 +3396,20 @@ pub(crate) mod macos {
                             );
                         }
                     }
-                    let mut cursor_updates = self.cursor.poll();
-                    if !cursor_updates.is_empty() {
-                        let first = cursor_updates.remove(0);
-                        for u in cursor_updates.into_iter().rev() {
-                            self.pending.push_front(u);
+                    let actively_suppressed = self.was_suppressed
+                        && self
+                            .display_suppressed
+                            .as_ref()
+                            .is_some_and(|f| f.load());
+                    if !actively_suppressed {
+                        let mut cursor_updates = self.cursor.poll();
+                        if !cursor_updates.is_empty() {
+                            let first = cursor_updates.remove(0);
+                            for u in cursor_updates.into_iter().rev() {
+                                self.pending.push_front(u);
+                            }
+                            return Ok(Some(first));
                         }
-                        return Ok(Some(first));
                     }
                 }
 
@@ -3401,12 +3482,31 @@ pub(crate) mod macos {
                 let sample = if self.flush_remaining > 0
                     || self.pending_resize.has_pending()
                     || self.held_frame
+                    || self.was_suppressed
                 {
                     match tokio::time::timeout(self.frame_interval, self.stream.next()).await {
                         Ok(sample) => sample,
                         Err(_) => {
                             if self.held_frame {
                                 self.send_held_frame();
+                                continue;
+                            }
+                            if self.was_suppressed {
+                                self.was_suppressed = false;
+                                if let Some(gfx) = self.gfx.as_ref() {
+                                    gfx.demigrate_on_resume();
+                                    if let Some(pb) = self.last_frame.as_ref() {
+                                        if let Err(e) =
+                                            submit_to_gfx(gfx, pb, self.nv12, true, false)
+                                        {
+                                            tracing::warn!(
+                                                error = ?e,
+                                                "EGFX resume submit_bgra failed"
+                                            );
+                                        }
+                                        self.flush_remaining = self.flush_frames;
+                                    }
+                                }
                                 continue;
                             }
                             if self.flush_remaining > 0 {
@@ -3872,6 +3972,33 @@ mod tests {
         let clone = size.clone();
         clone.set(u16::MAX, 1);
         assert_eq!(size.get(), (u16::MAX, 1));
+    }
+
+    #[test]
+    fn suppressed_flag_idle_auto_pause_and_resume() {
+        // Default (0s) never pauses on inactivity.
+        let disabled = SuppressedFlag::default();
+        assert!(!disabled.load());
+        assert!(!disabled.is_idle_paused());
+
+        // Short timeout pauses after inactivity and wakes immediately on input.
+        let flag = SuppressedFlag::with_idle_pause_ms(30);
+        assert!(!flag.load());
+        std::thread::sleep(Duration::from_millis(45));
+        assert!(flag.is_idle_paused());
+        assert!(flag.load());
+
+        flag.note_activity();
+        assert!(!flag.is_idle_paused());
+        assert!(!flag.load());
+
+        // Client-driven SuppressOutput still works independently.
+        let client = Arc::new(AtomicBool::new(true));
+        flag.set(client.clone());
+        assert!(flag.load());
+        assert!(!flag.is_idle_paused());
+        client.store(false, Ordering::Relaxed);
+        assert!(!flag.load());
     }
 
     #[test]

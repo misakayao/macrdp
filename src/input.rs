@@ -32,6 +32,9 @@ pub struct MacInputHandler {
     /// Records mouse-button-down timestamps so the H.264 path can lower its
     /// keyframe threshold briefly after a click. `None` with `--no-h264`.
     click_signal: Option<crate::capture::ClickSignal>,
+    /// Shared activity/suppress handle so any client keyboard or mouse input
+    /// resets the idle auto-pause timer and resumes video/audio immediately.
+    activity_signal: Option<crate::capture::SuppressedFlag>,
     /// Shared with `InputRelease`, so the connection hook can release what a
     /// connection left pressed when it ends (the server owns this handler).
     #[cfg(target_os = "macos")]
@@ -93,6 +96,7 @@ impl MacInputHandler {
         Ok(Self {
             desktop_size,
             click_signal,
+            activity_signal: None,
             #[cfg(target_os = "macos")]
             inner: std::sync::Arc::new(std::sync::Mutex::new(inner)),
         })
@@ -118,10 +122,20 @@ impl MacInputHandler {
         }
         self
     }
+
+    /// Share the server's `SuppressedFlag` so any client input resets the
+    /// idle auto-pause timer and resumes video/audio immediately.
+    pub fn with_activity_signal(mut self, signal: crate::capture::SuppressedFlag) -> Self {
+        self.activity_signal = Some(signal);
+        self
+    }
 }
 
 impl RdpServerInputHandler for MacInputHandler {
     fn keyboard(&mut self, event: KeyboardEvent) {
+        if let Some(sig) = &self.activity_signal {
+            sig.note_activity();
+        }
         #[cfg(target_os = "macos")]
         lock_inner(&self.inner).keyboard(event);
         #[cfg(not(target_os = "macos"))]
@@ -129,6 +143,9 @@ impl RdpServerInputHandler for MacInputHandler {
     }
 
     fn mouse(&mut self, event: MouseEvent) {
+        if let Some(sig) = &self.activity_signal {
+            sig.note_activity();
+        }
         // A button-down is the "user intent" signal the H.264 path uses to lower
         // its keyframe threshold for a moment (a click usually precedes a UI
         // change). Record before delegating, since `inner.mouse` takes `event`.
