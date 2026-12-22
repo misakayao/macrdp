@@ -2666,24 +2666,12 @@ pub(crate) mod macos {
         }
 
         /// Run one lossless text refinement step on the kept last frame (see
-        /// `Gfx::refine_step`).
+        /// `Gfx::refine_step_pixel_buffer`).
         fn refine_step(&self) {
             let (Some(gfx), Some(pb)) = (self.gfx.as_ref(), self.last_frame.as_ref()) else {
                 return;
             };
-            let Ok(guard) = pb.lock(CVPixelBufferLockFlags::READ_ONLY) else {
-                return;
-            };
-            let (Ok(w), Ok(h)) = (u16::try_from(guard.width()), u16::try_from(guard.height()))
-            else {
-                return;
-            };
-            gfx.refine_step(
-                guard.as_slice(),
-                guard.bytes_per_row(),
-                (w, h),
-                self.refine_color_share,
-            );
+            gfx.refine_step_pixel_buffer(pb, self.refine_color_share);
         }
 
         /// The SCK stream sent no frame for one interval while a frame is held
@@ -3248,6 +3236,33 @@ pub(crate) mod macos {
         if nv12 {
             return gfx.submit_nv12(pixel_buffer, request_keyframe, flush);
         }
+        if crate::metal_gpu::is_enabled() && crate::videotoolbox::is_full_range_enabled() {
+            match crate::metal_gpu::convert_bgra_to_nv12(
+                pixel_buffer.as_ptr() as *const std::ffi::c_void
+            ) {
+                Ok(nv12_buf) => {
+                    if flush {
+                        if let (Ok(w), Ok(h)) = (
+                            u16::try_from(pixel_buffer.width()),
+                            u16::try_from(pixel_buffer.height()),
+                        ) {
+                            let same = crate::refine::TileGrid::new(u32::from(w), u32::from(h));
+                            return gfx.submit_nv12_tiles(
+                                nv12_buf.as_ptr(),
+                                (w, h),
+                                Some(&same),
+                                request_keyframe,
+                                flush,
+                            );
+                        }
+                    }
+                    return gfx.submit_nv12_raw(nv12_buf.as_ptr(), request_keyframe, flush);
+                }
+                Err(e) => {
+                    tracing::trace!(error = ?e, "Metal GPU NV12 fallback to CPU");
+                }
+            }
+        }
         let guard = pixel_buffer
             .lock(CVPixelBufferLockFlags::READ_ONLY)
             .map_err(|e| anyhow!("CVPixelBuffer::lock OSStatus {e}"))?;
@@ -3285,6 +3300,33 @@ pub(crate) mod macos {
         skip: &crate::refine::TileGrid,
         request_keyframe: bool,
     ) -> Result<bool> {
+        if crate::metal_gpu::is_enabled() && crate::videotoolbox::is_full_range_enabled() {
+            if let (Ok(w), Ok(h)) = (
+                u16::try_from(pixel_buffer.width()),
+                u16::try_from(pixel_buffer.height()),
+            ) {
+                match crate::metal_gpu::convert_bgra_to_nv12_and_diff(
+                    pixel_buffer.as_ptr() as *const std::ffi::c_void,
+                    prev.map(|p| p.as_ptr() as *const std::ffi::c_void),
+                    u32::from(w),
+                    u32::from(h),
+                    skip,
+                ) {
+                    Ok((nv12_buf, changed)) => {
+                        return gfx.submit_nv12_tiles(
+                            nv12_buf.as_ptr(),
+                            (w, h),
+                            Some(&changed),
+                            request_keyframe,
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        tracing::trace!(error = ?e, "Metal GPU convert_and_diff fallback to CPU");
+                    }
+                }
+            }
+        }
         let guard = pixel_buffer
             .lock(CVPixelBufferLockFlags::READ_ONLY)
             .map_err(|e| anyhow!("CVPixelBuffer::lock OSStatus {e}"))?;

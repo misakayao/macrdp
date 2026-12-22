@@ -317,6 +317,18 @@ impl TileGrid {
     pub fn cols_rows(&self) -> (u32, u32) {
         (self.cols, self.rows)
     }
+
+    /// Populate tile flags from a row-major byte slice (`0` = false, non-zero = true).
+    #[cfg(target_os = "macos")]
+    pub fn set_from_flags(&mut self, flags: &[u8]) {
+        if flags.len() != self.set.len() {
+            self.mark_all();
+            return;
+        }
+        for (dst, &f) in self.set.iter_mut().zip(flags) {
+            *dst = f != 0;
+        }
+    }
 }
 
 /// The tiles in which the captured frame `cur` (`width` x `height` pixels,
@@ -466,6 +478,122 @@ pub fn take_refine_chunk(
         }
     }
     chunk
+}
+
+/// Metal GPU-accelerated equivalent of [`take_refine_chunk`]: classifies all
+/// pending tiles as text vs photo on the GPU (`classify_text_tiles`), then
+/// encodes text runs in parallel into ClearCodec Layer-1 BGR RLE wire streams
+/// on the GPU (`encode_clearcodec_rects`), reading directly from `cur_pb`'s
+/// IOSurface texture with zero CPU pixel locks or copies.
+///
+/// Returns `Err` if Metal is unavailable or a tile/rect needs CPU fallback;
+/// `pending` is left unmodified on `Err` so the caller can fall back cleanly.
+#[cfg(target_os = "macos")]
+pub fn take_refine_chunk_gpu(
+    pending: &mut TileGrid,
+    cur_pb: *const std::ffi::c_void,
+    color_share: usize,
+) -> anyhow::Result<RefineChunk> {
+    let (cols, rows) = pending.cols_rows();
+    if cols <= 1 {
+        // Single-column grids can produce runs <= GLYPH_MAX_PIXELS that use
+        // ClearCodec's glyph cache; let CPU handle that degenerate case.
+        anyhow::bail!("single-column tile grid uses CPU ClearCodec");
+    }
+
+    // 1. Collect all pending tiles and classify them in one Metal GPU dispatch.
+    let mut pending_coords: Vec<(u32, u32)> = Vec::new();
+    let mut pending_rects: Vec<TileRect> = Vec::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            if pending.is_set(c, r) {
+                pending_coords.push((c, r));
+                pending_rects.push(pending.tile_rect(c, r));
+            }
+        }
+    }
+    if pending_rects.is_empty() {
+        return Ok(RefineChunk {
+            tiles: Vec::new(),
+            total: 0,
+            picked: 0,
+        });
+    }
+
+    let flags = crate::metal_gpu::classify_text_tiles(cur_pb, &pending_rects, color_share)?;
+    let mut lossless_map = vec![false; (cols * rows) as usize];
+    for (&(c, r), flag) in pending_coords.iter().zip(flags) {
+        let Some(is_text) = flag else {
+            anyhow::bail!("tile exceeded GPU color hash table capacity");
+        };
+        lossless_map[(r * cols + c) as usize] = is_text;
+    }
+
+    // 2. Walk rows in order, batching up to 8 rows with text runs per GPU
+    //    ClearCodec dispatch, and commit rows up to REFINE_CHUNK_BYTES.
+    const ROW_BATCH: usize = 8;
+    let mut chunk = RefineChunk {
+        tiles: Vec::new(),
+        total: 0,
+        picked: 0,
+    };
+    let mut bytes = 0usize;
+    let mut row = 0u32;
+
+    while row < rows && bytes < REFINE_CHUNK_BYTES {
+        let mut batch_rows: Vec<(u32, Vec<TileRect>)> = Vec::new();
+        let mut batch_rects: Vec<TileRect> = Vec::new();
+        let mut text_rows = 0usize;
+
+        while row < rows && text_rows < ROW_BATCH {
+            let r = row;
+            row += 1;
+            let base = (r * cols) as usize;
+            let row_lossless = &lossless_map[base..base + cols as usize];
+            let has_pending = (0..cols).any(|c| pending.is_set(c, r));
+            if !has_pending {
+                continue;
+            }
+            let runs = pending
+                .runs_larger_than(GLYPH_MAX_PIXELS, |c, rr| rr == r && row_lossless[c as usize]);
+            if !runs.is_empty() {
+                text_rows += 1;
+                batch_rects.extend_from_slice(&runs);
+            }
+            batch_rows.push((r, runs));
+        }
+
+        let encoded_batch = if batch_rects.is_empty() {
+            Vec::new()
+        } else {
+            crate::metal_gpu::encode_clearcodec_rects(cur_pb, &batch_rects)?
+        };
+        let mut enc_iter = encoded_batch.into_iter();
+
+        for (r, runs) in batch_rows {
+            let base = (r * cols) as usize;
+            let row_lossless = &lossless_map[base..base + cols as usize];
+            for c in 0..cols {
+                if pending.is_set(c, r) {
+                    pending.unset(c, r);
+                    chunk.total += 1;
+                    chunk.picked += usize::from(row_lossless[c as usize]);
+                }
+            }
+            for rect in runs {
+                let encoded = enc_iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("GPU ClearCodec result count mismatch"))?;
+                bytes += encoded.len();
+                chunk.tiles.push((rect, encoded));
+            }
+            if bytes >= REFINE_CHUNK_BYTES {
+                break;
+            }
+        }
+    }
+
+    Ok(chunk)
 }
 
 /// Write sequence numbers from `first` into ClearCodec bitmap streams

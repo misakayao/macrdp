@@ -44,6 +44,8 @@ mod local_socket;
 mod lock_activity;
 mod logging;
 mod main_display;
+#[cfg(target_os = "macos")]
+mod metal_gpu;
 mod monitor_layout;
 mod multi_monitor;
 mod multitransport;
@@ -3252,6 +3254,8 @@ fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
             "KEEP_DISPLAY_COLOR_SPACE",
             "MACRDP_KEEP_DISPLAY_COLOR_SPACE",
         ),
+        // Metal GPU compute offload (NV12 + tile diff + ClearCodec; 1 = enabled, default).
+        ("METAL_GPU", "MACRDP_METAL_GPU"),
     ] {
         let Some(val) = cfg.get(cfg_key).filter(|v| !v.is_empty()) else {
             continue;
@@ -3339,6 +3343,7 @@ const BRIDGED_ON_OFF_KEYS: &[&str] = &[
     "HEALTH_CHECK",
     "KEEP_DISPLAY_COLOR_SPACE",
     "MACRDP_AUDIT_JSON",
+    "METAL_GPU",
     "MIC_DUMP",
 ];
 
@@ -3423,6 +3428,7 @@ const CONFIG_KEYS: &[&str] = &[
     "MAIN_DISPLAY_WHILE_CONNECTED",
     "MAP_CTRL_TO_CMD",
     "MAX_CLIENT_SIZE",
+    "METAL_GPU",
     "MIC_DUMP",
     "MULTI_MONITOR",
     "MULTI_MONITOR_MAX",
@@ -4113,20 +4119,42 @@ async fn async_main() -> Result<()> {
                 }
                 _ => (w, h),
             };
-            // 60 Hz: real displays bottom out around 24 Hz. Refresh rate is
-            // metadata here (capture cadence is governed by --fps); pass a
-            // safe value so CGVirtualDisplay doesn't reject the mode.
+            // Match the virtual display refresh rate to the capture cadence
+            // (clamped to 24..=120 Hz, with fallback to 60 Hz if CoreGraphics
+            // rejects the custom rate) so WindowServer and CVDisplayLink apps
+            // don't composite at 60 Hz only for --fps 30 capture to drop half.
             // Before any client: --width/--height are Retina pixels (the UI at
             // half that), for `auto` too. Each connection then picks its own
             // UI scale in `CaptureDisplay::sync_virtual_display`.
+            let vd_refresh_hz = args
+                .fps
+                .unwrap_or(if args.enable_h264 { 60 } else { 15 })
+                .clamp(24, 120);
             let create = |(w, h): (u16, u16)| {
                 virtual_display::VirtualDisplay::new(
                     u32::from(w),
                     u32::from(h),
-                    60,
+                    vd_refresh_hz,
                     vd_hidpi.capable(),
                     if vd_hidpi.capable() { 2 } else { 1 },
                 )
+                .or_else(|e| {
+                    if vd_refresh_hz == 60 {
+                        return Err(e);
+                    }
+                    warn!(
+                        error = format!("{e:#}"),
+                        refresh_hz = vd_refresh_hz,
+                        "CGVirtualDisplay rejected custom refresh rate; falling back to 60 Hz"
+                    );
+                    virtual_display::VirtualDisplay::new(
+                        u32::from(w),
+                        u32::from(h),
+                        60,
+                        vd_hidpi.capable(),
+                        if vd_hidpi.capable() { 2 } else { 1 },
+                    )
+                })
             };
             // The remembered size came from a client: if the display can't be
             // created at it, forget it and use the configured size, rather
@@ -4152,6 +4180,7 @@ async fn async_main() -> Result<()> {
                 display_id = vd.display_id(),
                 origin = ?vd.origin_pts(),
                 size = ?vd.size_pts(),
+                refresh_hz = vd_refresh_hz,
                 hidpi = virtual_display::is_hidpi_virtual_display(vd.display_id()),
                 "virtual display attached — the RDP session uses this surface; \
                  your primary panel is untouched"

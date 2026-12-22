@@ -84,6 +84,14 @@ pub struct Encoder {
 /// landing on a congested link. ~24 h at 60 fps; a backstop, not a schedule.
 const VT_KEYFRAME_BACKSTOP: u32 = 5_000_000;
 
+/// Whether full-range NV12 (`420f`) H.264 input is enabled (`MACRDP_H264_FULL_RANGE`, default ON).
+pub fn is_full_range_enabled() -> bool {
+    !matches!(
+        std::env::var("MACRDP_H264_FULL_RANGE").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE")
+    )
+}
+
 /// Whether VideoToolbox runs in real-time mode (`kVTCompressionPropertyKey_RealTime`).
 /// On by default; `MACRDP_VT_REALTIME=0` turns it off, for an A/B
 /// (`vt_realtime_ab`, a hand-run benchmark below).
@@ -122,10 +130,7 @@ impl Encoder {
         // Default to full-range NV12 — verified to fix mstsc's washed/lighter
         // image while keeping FreeRDP correct. Opt back out to video-range (let
         // VT convert from BGRA) with MACRDP_H264_FULL_RANGE=0 for debugging.
-        let full_range = !matches!(
-            std::env::var("MACRDP_H264_FULL_RANGE").as_deref(),
-            Ok("0") | Ok("false") | Ok("FALSE")
-        );
+        let full_range = is_full_range_enabled();
         // Keyframe interval is a frame count; derive it from the requested
         // seconds and the frame rate. At least 1 (every frame an IDR).
         let keyframe_frames = (f64::from(fps) * f64::from(keyframe_secs)).round().max(1.0) as u32;
@@ -234,14 +239,27 @@ impl Encoder {
     /// encode completes, so the caller can drop its reference right after.
     /// The buffer must match the encoder's size and be `420f`; anything else
     /// is refused rather than encoded wrong.
+    #[allow(dead_code)]
     pub fn encode_pixel_buffer(
         &mut self,
         pixel_buffer: &screencapturekit::cv::CVPixelBuffer,
         force_keyframe: bool,
     ) -> Result<()> {
-        let pixel_buffer = pixel_buffer.as_ptr() as *const c_void;
-        // SAFETY: `pixel_buffer` comes from a live, retained `CVPixelBuffer`
-        // borrowed for the whole call.
+        self.encode_nv12_ref(pixel_buffer.as_ptr() as *const c_void, force_keyframe)
+    }
+
+    /// Submit a raw retained full-range NV12 (`420f`) `CVPixelBufferRef` (from
+    /// ScreenCaptureKit `--capture-nv12` or the Metal GPU converter pool) to
+    /// VideoToolbox, scheduling periodic keyframes identically to `encode_bgra`.
+    pub fn encode_nv12_ref(
+        &mut self,
+        pixel_buffer: *const c_void,
+        force_keyframe: bool,
+    ) -> Result<()> {
+        if pixel_buffer.is_null() {
+            bail!("NV12 pixel buffer is null");
+        }
+        // SAFETY: `pixel_buffer` is a valid retained `CVPixelBufferRef` for the duration of the call.
         let (w, h, fmt) = unsafe {
             (
                 ffi::CVPixelBufferGetWidth(pixel_buffer),
@@ -261,6 +279,13 @@ impl Encoder {
         }
         let pts = self.next_pts;
         self.next_pts = self.next_pts.wrapping_add(1);
+        let due = keyframe_due(self.frames_since_keyframe, self.keyframe_interval);
+        let force_keyframe = force_keyframe || due;
+        self.frames_since_keyframe = if force_keyframe {
+            1
+        } else {
+            self.frames_since_keyframe.saturating_add(1)
+        };
         ffi::submit_to_vt(&self.inner, pixel_buffer, pts, self.fps, force_keyframe)
     }
 
@@ -318,6 +343,31 @@ pub fn nv12_full_range_to_bgra(
         out,
         dst_stride,
     )
+}
+
+/// Scalar BT.709 full-range BGRA → NV12 reference, exposed for Metal GPU tests.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn bgra_to_nv12_full_range_ref(
+    bgra: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    y_plane: &mut [u8],
+    y_stride: usize,
+    cbcr_plane: &mut [u8],
+    cbcr_stride: usize,
+) {
+    ffi::bgra_to_nv12_full_range(
+        bgra,
+        src_stride,
+        width,
+        height,
+        y_plane,
+        y_stride,
+        cbcr_plane,
+        cbcr_stride,
+    );
 }
 
 mod ffi {

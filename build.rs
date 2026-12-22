@@ -26,6 +26,16 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=IOUSBHost");
     println!("cargo:rustc-link-lib=framework=Foundation");
 
+    // Compile the Metal GPU compute offload bridge (NV12 + tile diff + ClearCodec).
+    println!("cargo:rerun-if-changed=src/metal_gpu.m");
+    cc::Build::new()
+        .file("src/metal_gpu.m")
+        .flag("-fobjc-arc")
+        .compile("macrdp_metal_gpu");
+    println!("cargo:rustc-link-lib=framework=Metal");
+    println!("cargo:rustc-link-lib=framework=CoreVideo");
+    println!("cargo:rustc-link-lib=framework=IOSurface");
+
     // /usr/lib/swift holds most of Swift's stdlib on modern macOS — cheap to
     // include even though libswift_Concurrency.dylib lives only in the Xcode
     // toolchain on this version of macOS.

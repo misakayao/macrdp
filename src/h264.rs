@@ -2114,7 +2114,10 @@ enum FrameInput<'a> {
         stride: usize,
         tiles: Option<FrameTiles<'a>>,
     },
-    Nv12(&'a screencapturekit::cv::CVPixelBuffer),
+    Nv12 {
+        pixel_buffer: *const std::ffi::c_void,
+        tiles: Option<FrameTiles<'a>>,
+    },
 }
 
 /// What the capture loop knows of a BGRA frame for the lossless text
@@ -2728,7 +2731,54 @@ impl Gfx {
         request_keyframe: bool,
         flush: bool,
     ) -> Result<bool> {
-        self.submit_frame(FrameInput::Nv12(pixel_buffer), request_keyframe, flush)
+        self.submit_frame(
+            FrameInput::Nv12 {
+                pixel_buffer: pixel_buffer.as_ptr() as *const std::ffi::c_void,
+                tiles: None,
+            },
+            request_keyframe,
+            flush,
+        )
+    }
+
+    /// Submit a Metal GPU-converted full-range NV12 (`420f`) `CVPixelBufferRef`
+    /// along with optional lossless-text dirty tiles (computed on the GPU in
+    /// the same compute pass). Preserves full ClearCodec sharp-text refinement
+    /// while eliminating CPU BGRA→NV12 conversion.
+    pub fn submit_nv12_tiles(
+        &self,
+        pixel_buffer: *const std::ffi::c_void,
+        dims: (u16, u16),
+        changed: Option<&refine::TileGrid>,
+        request_keyframe: bool,
+        flush: bool,
+    ) -> Result<bool> {
+        self.submit_frame(
+            FrameInput::Nv12 {
+                pixel_buffer,
+                tiles: Some(FrameTiles { dims, changed }),
+            },
+            request_keyframe,
+            flush,
+        )
+    }
+
+    /// Submit a Metal GPU-converted full-range NV12 (`420f`) `CVPixelBufferRef`
+    /// without tile-diff metadata (non-refine / resume-IDR path).
+    pub fn submit_nv12_raw(
+        &self,
+        pixel_buffer: *const std::ffi::c_void,
+        request_keyframe: bool,
+        flush: bool,
+    ) -> Result<bool> {
+        self.submit_frame(
+            FrameInput::Nv12 {
+                pixel_buffer,
+                tiles: None,
+            },
+            request_keyframe,
+            flush,
+        )
     }
 
     fn submit_frame(
@@ -2761,7 +2811,8 @@ impl Gfx {
             // below.
             if self.tracks_tiles(ctx) {
                 let changed = match &frame {
-                    FrameInput::Bgra { tiles: Some(t), .. } => t.changed,
+                    FrameInput::Bgra { tiles: Some(t), .. }
+                    | FrameInput::Nv12 { tiles: Some(t), .. } => t.changed,
                     _ => None,
                 };
                 ctx.refine.lock().unwrap().on_captured(changed);
@@ -3261,8 +3312,7 @@ impl Gfx {
             // encoded (the client already shows it).
             let regions = if self.lossless_text && ctx.extras.is_empty() {
                 let tiles = match &frame {
-                    FrameInput::Bgra { tiles, .. } => *tiles,
-                    FrameInput::Nv12(_) => None,
+                    FrameInput::Bgra { tiles, .. } | FrameInput::Nv12 { tiles, .. } => *tiles,
                 };
                 let surface_dims = ctx.dims;
                 let whole = force_keyframe
@@ -3285,7 +3335,9 @@ impl Gfx {
                 FrameInput::Bgra { bgra, stride, .. } => {
                     encoder.encode_bgra(bgra, stride, force_keyframe)?
                 }
-                FrameInput::Nv12(pb) => encoder.encode_pixel_buffer(pb, force_keyframe)?,
+                FrameInput::Nv12 { pixel_buffer, .. } => {
+                    encoder.encode_nv12_ref(pixel_buffer, force_keyframe)?
+                }
             }
             if let Some(regions) = regions {
                 ctx.refine.lock().unwrap().on_encoded(pts, regions);
@@ -3326,7 +3378,72 @@ impl Gfx {
     /// `refine::REFINE_CHUNK_BYTES`, one at a time (the next after the client
     /// acknowledged the last one), so that a new H.264 frame waits behind one
     /// chunk at most. ZGFX compression of the chunk runs on a blocking thread.
+    #[allow(dead_code)]
     pub fn refine_step(&self, frame: &[u8], stride: usize, dims: (u16, u16), color_share: usize) {
+        let need = stride * usize::from(dims.1).saturating_sub(1) + usize::from(dims.0) * 4;
+        if frame.len() < need || stride < usize::from(dims.0) * 4 {
+            if let Some(refine) = self
+                .ctx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|ctx| self.tracks_tiles(ctx))
+                .map(|ctx| ctx.refine.clone())
+            {
+                refine.lock().unwrap().give_up();
+            }
+            return;
+        }
+        self.refine_step_with(dims, |pending| {
+            Some(refine::take_refine_chunk(pending, frame, stride, color_share))
+        });
+    }
+
+    /// GPU-accelerated lossless text refinement directly from the kept BGRA
+    /// `CVPixelBuffer` (classifies tiles and encodes ClearCodec Layer-1 RLE on
+    /// Metal GPU without locking or copying the buffer on CPU). Falls back
+    /// transparently to CPU `take_refine_chunk` if Metal is disabled or rejects
+    /// the frame.
+    pub fn refine_step_pixel_buffer(
+        &self,
+        pb: &screencapturekit::cv::CVPixelBuffer,
+        color_share: usize,
+    ) {
+        let (Ok(w), Ok(h)) = (u16::try_from(pb.width()), u16::try_from(pb.height())) else {
+            return;
+        };
+        let dims = (w, h);
+        self.refine_step_with(dims, |pending| {
+            if crate::metal_gpu::is_enabled() {
+                match refine::take_refine_chunk_gpu(
+                    pending,
+                    pb.as_ptr() as *const std::ffi::c_void,
+                    color_share,
+                ) {
+                    Ok(chunk) => return Some(chunk),
+                    Err(e) => {
+                        trace!(error = ?e, "Metal GPU ClearCodec fallback to CPU");
+                    }
+                }
+            }
+            let Ok(guard) = pb.lock(screencapturekit::cv::CVPixelBufferLockFlags::READ_ONLY) else {
+                return None;
+            };
+            let stride = guard.bytes_per_row();
+            let slice = guard.as_slice();
+            let need = stride * usize::from(h).saturating_sub(1) + usize::from(w) * 4;
+            if slice.len() < need || stride < usize::from(w) * 4 {
+                return None;
+            }
+            Some(refine::take_refine_chunk(pending, slice, stride, color_share))
+        });
+    }
+
+    fn refine_step_with(
+        &self,
+        dims: (u16, u16),
+        make_chunk: impl FnOnce(&mut refine::TileGrid) -> Option<refine::RefineChunk>,
+    ) {
         if !self.lossless_text || self.egfx_on_lossy.load(Ordering::Relaxed) {
             return;
         }
@@ -3409,16 +3526,13 @@ impl Gfx {
                     return;
                 }
             }
-            let need = stride * usize::from(dims.1).saturating_sub(1) + usize::from(dims.0) * 4;
-            if frame.len() < need || stride < usize::from(dims.0) * 4 {
-                r.give_up();
-                return;
-            }
             (r.take_pending(), r.next_seq(), r.job_tag(surface_id))
         };
-        // ClearCodec encoding takes some milliseconds: outside the lock (the
-        // frame-ack handler takes it).
-        let chunk = refine::take_refine_chunk(&mut pending, frame, stride, color_share);
+        // ClearCodec encoding runs outside the lock (the frame-ack handler takes it).
+        let Some(chunk) = make_chunk(&mut pending) else {
+            refine.lock().unwrap().give_up();
+            return;
+        };
         refine
             .lock()
             .unwrap()
