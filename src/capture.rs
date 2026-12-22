@@ -544,6 +544,7 @@ pub struct SuppressedFlag {
     client: Arc<std::sync::Mutex<Arc<AtomicBool>>>,
     idle_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
     last_activity_ms: Arc<std::sync::atomic::AtomicU64>,
+    last_wake_ms: Arc<std::sync::atomic::AtomicU64>,
     idle_paused: Arc<AtomicBool>,
 }
 
@@ -568,9 +569,38 @@ impl SuppressedFlag {
             client: Arc::new(std::sync::Mutex::new(Arc::new(AtomicBool::new(false)))),
             idle_timeout_ms: Arc::new(std::sync::atomic::AtomicU64::new(timeout_ms)),
             last_activity_ms: Arc::new(std::sync::atomic::AtomicU64::new(Self::now_ms())),
+            last_wake_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             idle_paused: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    /// Declare user activity to macOS power management so a sleeping display
+    /// wakes immediately (synthetic `CGEvent`s alone do NOT wake a sleeping
+    /// display or reset macOS's `displaysleep` timer under `--allow-sleep`).
+    /// Throttled to at most once per 30 s during active use, or 0.5 s when
+    /// resuming from idle/asleep.
+    #[cfg(not(test))]
+    fn maybe_wake_display(&self, force: bool) {
+        let now = Self::now_ms();
+        let min_interval = if force { 500 } else { 30_000 };
+        let prev = self.last_wake_ms.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < min_interval {
+            return;
+        }
+        if self
+            .last_wake_ms
+            .compare_exchange(prev, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            if force && crate::virtual_display::any_display_asleep() {
+                tracing::info!("client input received while display asleep — waking display");
+            }
+            crate::virtual_display::wake_display();
+        }
+    }
+
+    #[cfg(test)]
+    fn maybe_wake_display(&self, _force: bool) {}
 
     /// Makes `flag` the current connection's flag and resets idle activity.
     pub fn set(&self, flag: Arc<AtomicBool>) {
@@ -578,14 +608,42 @@ impl SuppressedFlag {
         self.note_activity();
     }
 
-    /// Record client keyboard/mouse input so the idle timer restarts and any
-    /// active idle auto-pause immediately disengages.
+    /// Record passive client input (e.g. pointer motion) so the idle timer
+    /// restarts, any active idle auto-pause disengages, and macOS display
+    /// sleep stays reset during active RDP use.
     pub fn note_activity(&self) {
         self.last_activity_ms
             .store(Self::now_ms(), Ordering::Relaxed);
         if self.idle_paused.swap(false, Ordering::Relaxed) {
             tracing::info!("idle auto-pause: client input received — resuming video/audio");
+            self.maybe_wake_display(true);
+        } else {
+            self.maybe_wake_display(false);
         }
+    }
+
+    /// Record explicit interactive input (mouse click, scroll, or key event):
+    /// wakes a sleeping display immediately and clears any stuck client
+    /// `SuppressOutput` flag (a minimized window cannot receive clicks/keys).
+    pub fn note_explicit_input(&self) {
+        let cleared_client = self
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .swap(false, Ordering::Relaxed);
+        if cleared_client {
+            tracing::info!("explicit client input cleared suppress-output state — resuming video");
+        }
+        self.last_activity_ms
+            .store(Self::now_ms(), Ordering::Relaxed);
+        let resumed_idle = self.idle_paused.swap(false, Ordering::Relaxed);
+        if resumed_idle {
+            tracing::info!("idle auto-pause: client input received — resuming video/audio");
+        }
+        let need_wake = resumed_idle
+            || cleared_client
+            || cfg!(not(test)) && crate::virtual_display::any_display_asleep();
+        self.maybe_wake_display(need_wake);
     }
 
     /// Whether the idle auto-pause timer has elapsed since the last input.
@@ -3058,8 +3116,36 @@ pub(crate) mod macos {
         /// display sleep removes it until wake), then captures it again.
         async fn reopen_stream(&mut self) -> Result<()> {
             let started = Instant::now();
+            let mut woke_logged = false;
             loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                // Never block a pending client resize inside the reopen loop.
+                if self.pending_resize.has_pending() {
+                    return Ok(());
+                }
+                // While suppressed (minimized or idle auto-paused), don't wake
+                // the sleeping display — let the Mac stay asleep until input.
+                if self
+                    .display_suppressed
+                    .as_ref()
+                    .is_some_and(|f| f.load())
+                {
+                    self.was_suppressed = true;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                // Active (un-suppressed) session: if the display is asleep,
+                // wake it proactively so SCK can reattach without needing a
+                // window resize or reconnect.
+                if crate::virtual_display::any_display_asleep() {
+                    if !woke_logged {
+                        woke_logged = true;
+                        tracing::info!(
+                            "SCK capture stopped while display asleep — waking display to reopen"
+                        );
+                    }
+                    crate::virtual_display::wake_display();
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 if !crate::permissions::screen_allowed() {
                     return Err(anyhow!(ScreenRecordingDenied));
                 }
@@ -3100,12 +3186,15 @@ pub(crate) mod macos {
                     crate::virtual_display::record_id_change(self.display_id, id);
                     self.display_id = id;
                 }
+                let _ = crate::virtual_display::refresh_live_bounds(self.display_id);
                 match DisplayStream::start(display, &self.stream_config) {
                     Ok(stream) => {
                         self.stream = stream;
-                        // The screen changed while the capture was down.
+                        // The screen changed while the capture was down; force
+                        // a fresh IDR + flush burst on the first live frame.
                         self.seeded = false;
                         self.first_frame_logged = false;
+                        self.was_suppressed = true;
                         tracing::info!(
                             display_id = self.display_id,
                             after_ms = started.elapsed().as_millis() as u64,
@@ -4204,13 +4293,17 @@ mod tests {
         assert!(!flag.is_idle_paused());
         assert!(!flag.load());
 
-        // Client-driven SuppressOutput still works independently.
+        // Client-driven SuppressOutput still works independently; passive
+        // motion preserves it, while explicit click/key input clears a stuck flag.
         let client = Arc::new(AtomicBool::new(true));
         flag.set(client.clone());
         assert!(flag.load());
         assert!(!flag.is_idle_paused());
-        client.store(false, Ordering::Relaxed);
+        flag.note_activity();
+        assert!(flag.load());
+        flag.note_explicit_input();
         assert!(!flag.load());
+        assert!(!client.load(Ordering::Relaxed));
     }
 
     #[test]

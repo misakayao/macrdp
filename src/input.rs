@@ -134,7 +134,7 @@ impl MacInputHandler {
 impl RdpServerInputHandler for MacInputHandler {
     fn keyboard(&mut self, event: KeyboardEvent) {
         if let Some(sig) = &self.activity_signal {
-            sig.note_activity();
+            sig.note_explicit_input();
         }
         #[cfg(target_os = "macos")]
         lock_inner(&self.inner).keyboard(event);
@@ -144,7 +144,11 @@ impl RdpServerInputHandler for MacInputHandler {
 
     fn mouse(&mut self, event: MouseEvent) {
         if let Some(sig) = &self.activity_signal {
-            sig.note_activity();
+            if matches!(event, MouseEvent::Move { .. }) {
+                sig.note_activity();
+            } else {
+                sig.note_explicit_input();
+            }
         }
         // A button-down is the "user intent" signal the H.264 path uses to lower
         // its keyframe threshold for a moment (a click usually precedes a UI
